@@ -7,6 +7,7 @@ from __future__ import annotations
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 import torch
@@ -28,7 +29,8 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     SYSTEM_TOKEN_ID,
     TEXT_PAD_TOKEN_ID,
 )
-from vllm_omni.model_executor.models.zonos3_small.prompt import (
+from vllm_omni.model_executor.models.zonos3_small.kernels import build_prefix_force_table
+from vllm_omni.model_executor.models.zonos3_small.processing import (
     MASK_NAMES,
     ChatTurn,
     CtxSeg,
@@ -41,7 +43,6 @@ from vllm_omni.model_executor.models.zonos3_small.prompt import (
     build_speech_prompt,
     build_translate_prompt,
 )
-from vllm_omni.model_executor.models.zonos3_small.sampling import build_prefix_force_table
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker_v2.warmup import is_warmup_request
@@ -93,7 +94,6 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         self._has_audio: bool = False
         self._has_text: bool = False
         self._use_gumbel: bool = True
-        self._tokenizer: Zonos3TextTokenizer | None = None
 
         pin = device.type == "cuda"
         max_tok = self.step_buffers.max_num_tokens
@@ -106,13 +106,9 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         self._cpu_sample_is_audio = torch.empty(max_seq, dtype=torch.bool, pin_memory=pin)
         self._cpu_sample_text_mask_id = torch.empty(max_seq, dtype=torch.int64, pin_memory=pin)
 
-    def _get_tokenizer(self) -> Zonos3TextTokenizer:
-        if self._tokenizer is None:
-            from transformers import AutoTokenizer
-
-            hf_tok = AutoTokenizer.from_pretrained(self.vllm_config.model_config.model)
-            self._tokenizer = Zonos3TextTokenizer(hf_tok)
-        return self._tokenizer
+    @cached_property
+    def _tokenizer(self) -> Zonos3TextTokenizer:
+        return Zonos3TextTokenizer.from_pretrained(self.vllm_config.model_config.model)
 
     def _request_info(self, req_index: int) -> dict[str, object]:
         info = dict(self.intermediate_buffer.buffers[req_index])
@@ -131,9 +127,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         if isinstance(wav, torch.Tensor):
             sample_rate = info.get(sr_key)
             sr = int(sample_rate) if isinstance(sample_rate, (int, float)) else SAMPLE_RATE_HZ
-            if for_context:
-                return self.model.encode_context_waveform(wav, sr)
-            return self.model.encode_audio_waveform(wav, sr)
+            return self.model.encode_waveform(wav, sr, for_context=for_context)
         return None
 
     def _build_mm_chat_rows(
@@ -166,8 +160,8 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
                 wav = getattr(wav_entry, "data", wav_entry)
                 if not isinstance(wav, torch.Tensor):
                     continue
-                ctx = self.model.encode_context_waveform(wav.reshape(-1), SAMPLE_RATE_HZ)
-                emb = self.model.encode_reference_segments([(ctx, x_user)])
+                ctx = self.model.encode_waveform(wav.reshape(-1), SAMPLE_RATE_HZ, for_context=True)
+                emb = self.model.refcomp.encode_segments([(ctx, x_user)])
                 ctx_segs.append(CtxSeg(codes=ctx, row=row_start, rows=n_rows, x=x_user))
                 if emb.shape[0] >= n_rows:
                     emb = emb[:n_rows]
@@ -198,7 +192,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         if not task:
             return self._build_mm_chat_rows(prompt_ids, mm_features, max_tokens)
 
-        tok = self._get_tokenizer()
+        tok = self._tokenizer
         text = str(info.get("text", ""))
         audio_codes = None
         if task in ("continue", "asr", "translate", "chat", "caption"):
@@ -254,7 +248,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         override_embeds: torch.Tensor | None = None
         if rows.ctx:
             segments = [(seg.codes, seg.x) for seg in rows.ctx]
-            override_embeds = self.model.encode_reference_segments(segments)
+            override_embeds = self.model.refcomp.encode_segments(segments)
         return (
             rows,
             task_prompt.mode,

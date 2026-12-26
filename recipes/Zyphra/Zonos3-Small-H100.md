@@ -45,7 +45,7 @@ them into 44.1 kHz mono audio.
 
 | Profile | Stage 0 | Stage 1 | File under `vllm_omni/deploy/` |
 | --- | --- | --- | --- |
-| 1x H100 80 GB (NVFP4) | BF16 linear layers and FlashInfer cuTile W4A16 MoE on GPU 0 | Shares GPU 0 via CUDA MPS | `zonos3_small_1gpu_nvfp4.yaml` |
+| 1x H100 80 GB (NVFP4) | BF16 linear layers and FlashInfer cuTile W4A16 MoE on GPU 0 | Shares GPU 0 via CUDA MPS | `zonos3_small_1gpu.yaml` with `--stage-overrides` |
 | 1x H100 80 GB (INT8) | BF16 linear layers and vLLM Triton W8A16 MoE on GPU 0 | Shares GPU 0 via CUDA MPS | `zonos3_small_1gpu.yaml` |
 | 2x H100 80 GB (BF16) | BF16 with TP=2 on GPUs 0 and 1 | Shares GPU 1 via CUDA MPS | `zonos3_small.yaml` |
 
@@ -94,7 +94,19 @@ python -c 'from flashinfer.cutile import is_cuda_tile_available; assert is_cuda_
 vllm serve Zyphra/ZONOS3-Small \
   --omni \
   --host 0.0.0.0 \
-  --deploy-config vllm_omni/deploy/zonos3_small_1gpu_nvfp4.yaml \
+  --deploy-config vllm_omni/deploy/zonos3_small_1gpu.yaml \
+  --stage-overrides '{
+    "0": {
+      "quantization": "nvfp4_per_token",
+      "moe_backend": "auto",
+      "max_num_seqs": 64,
+      "gpu_memory_utilization": 0.90,
+      "compilation_config": {
+        "cudagraph_capture_sizes": [1,2,4,8,16,24,32,48,64,128,256,512,1024,2048,4096]
+      }
+    },
+    "1": {"max_num_seqs": 64, "gpu_memory_utilization": 0.08}
+  }' \
   --stage-init-timeout 600 \
   --port 8000
 ```

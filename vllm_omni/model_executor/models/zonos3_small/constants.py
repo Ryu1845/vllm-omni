@@ -74,6 +74,14 @@ def audio_frames(num_samples: int) -> int:
     return max(1, -(-num_samples // SAMPLES_PER_FRAME))
 
 
+def compressed_rows(frames: int, x: int) -> int:
+    """Number of model rows that ``frames`` codec frames occupy at compression factor ``x``."""
+    frames_i, x_i = int(frames), int(x)
+    if frames_i < 0 or x_i < 1:
+        raise ValueError(f"frames must be >= 0 and x >= 1, got {frames_i}, {x_i}")
+    return -(-frames_i // x_i)
+
+
 def pause_bucket(seconds: float) -> int | None:
     """Map a silence duration in seconds to pause bucket 1..10, or None under the smallest edge."""
     k = bisect.bisect_right(PAUSE_EDGES, float(seconds) + 1e-9)

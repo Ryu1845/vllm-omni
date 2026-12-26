@@ -87,7 +87,7 @@ async def test_adapter_build_history_and_ref_codes_no_voice_collision() -> None:
             del add_special_tokens
             return [10 + (ord(ch) % 20) for ch in text]
 
-    from vllm_omni.model_executor.models.zonos3_small.prompt import (
+    from vllm_omni.model_executor.models.zonos3_small.processing import (
         Reference,
         Zonos3TextTokenizer,
         build_tts_prompt,

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from functools import cached_property
 
 import numpy as np
 import torch
@@ -15,10 +16,8 @@ from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
     ARTTSAdapter,
     PreparedRequest,
-    SpeechServingContext,
     apply_max_new_tokens,
 )
-from vllm_omni.model_executor.models.zonos3_small.codec_encoder import resample_to_44k
 from vllm_omni.model_executor.models.zonos3_small.constants import (
     CODEBOOK_SIZE,
     MAX_PROMPT_ROWS,
@@ -27,12 +26,13 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     SAMPLE_RATE_HZ,
     audio_frames,
 )
-from vllm_omni.model_executor.models.zonos3_small.prompt import (
+from vllm_omni.model_executor.models.zonos3_small.processing import (
     Zonos3TextTokenizer,
     build_speech_prompt,
     chunk_max_frames,
     count_rows,
     normalize_text,
+    resample_to_44k,
 )
 
 _SUPPORTED_AUDIO_TASKS = ("tts", "generate", "continue")
@@ -55,20 +55,12 @@ class Zonos3SmallTTSAdapter(ARTTSAdapter):
     reports_length_truncation = True
     max_new_tokens_max = ZONOS3_DEFAULT_MAX_FRAMES
 
-    def __init__(self, ctx: SpeechServingContext) -> None:
-        super().__init__(ctx)
-        self._tokenizer: Zonos3TextTokenizer | None = None
-
-    def _get_tokenizer(self) -> Zonos3TextTokenizer:
-        if self._tokenizer is None:
-            from transformers import AutoTokenizer
-
-            engine_client = self.ctx.engine_client
-            if engine_client is None:
-                raise RuntimeError("zonos3_small serving requires an AR engine client")
-            hf_tok = AutoTokenizer.from_pretrained(engine_client.model_config.model)
-            self._tokenizer = Zonos3TextTokenizer(hf_tok)
-        return self._tokenizer
+    @cached_property
+    def _tokenizer(self) -> Zonos3TextTokenizer:
+        engine_client = self.ctx.engine_client
+        if engine_client is None:
+            raise RuntimeError("zonos3_small serving requires an AR engine client")
+        return Zonos3TextTokenizer.from_pretrained(engine_client.model_config.model)
 
     def _validate_reference_codes(self, rows: list[list[int]]) -> str | None:
         if len(rows) != NUM_CODEBOOKS:
@@ -174,11 +166,10 @@ class Zonos3SmallTTSAdapter(ARTTSAdapter):
             info["history"] = extra["history"]
         max_frames = request.max_new_tokens or (chunk_max_frames(text) if task == "tts" else 300)
         info["max_frames"] = int(max_frames)
-        tok = self._get_tokenizer()
         engine_client = self.ctx.engine_client
         hf_cfg = getattr(getattr(engine_client, "model_config", None), "hf_config", None)
         x_tts = int(getattr(hf_cfg, "refcomp_x_tts", None) or REFCOMP_X_TTS)
-        task_prompt = build_speech_prompt(tok, info, placeholder_codes, x_tts=x_tts)
+        task_prompt = build_speech_prompt(self._tokenizer, info, placeholder_codes, x_tts=x_tts)
         n_rows = count_rows(task_prompt.ops)
         if n_rows > MAX_PROMPT_ROWS:
             raise ValueError(f"Zonos3 prompt has {n_rows} rows, exceeding max_rows={MAX_PROMPT_ROWS}")

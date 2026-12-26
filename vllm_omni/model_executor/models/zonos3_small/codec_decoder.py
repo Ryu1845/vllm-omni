@@ -4,9 +4,7 @@
 
 from __future__ import annotations
 
-import json
 import math
-import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -18,34 +16,32 @@ from safetensors.torch import load_file as load_safetensors
 from torch import nn
 from torch.nn.attention import sdpa_kernel
 from vllm.logger import init_logger
-from vllm.transformers_utils.repo_utils import try_to_load_from_cache
 
 from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.model_executor.models.zonos3_small.codec_layers import (
-    CODEBOOK_DIMENSION,
+from vllm_omni.model_executor.models.zonos3_small.audio_tokenizer import (
     CODEC_ATTENTION_BACKENDS,
+    CONVNEXT_DEPTH,
+    CONVNEXT_HIDDEN_DIMENSION,
     CONVNEXT_KERNEL_SIZE,
-    ISTFT_FFT_SIZES,
-    ISTFT_HEAD_WIDTH,
-    ISTFT_HOP_SAMPLES,
-    ISTFT_MIXER_KERNEL_SIZE,
+    DECODER_FILE,
+    EXTERNAL_RESAMPLE_RATIO,
+    INTERNAL_RESAMPLE_RATIO,
+    INTERNAL_SAMPLES_PER_FRAME,
+    LARGE_STAGE,
+    SEMANTIC_DIMENSION,
+    SMALL_STAGE,
+    STAGE_PATCH_SIZE,
     ConvNeXtBlock,
-    FactorizedVectorQuantizer,
-    IstftHead,
     ProjectedTransformer,
+    SemanticResidualQuantizer,
     TransformerStageSpec,
     convnext_stack,
-    patch_up,
+    resolve_codec_directory,
     rotary_tables,
     sinc_resample,
+    stream_convnext,
 )
-from vllm_omni.model_executor.models.zonos3_small.constants import (
-    CODEBOOK_SIZE,
-    DEFAULT_AUDIO_TOKENIZER_REPO,
-    NUM_CODEBOOKS,
-    SAMPLE_RATE_HZ,
-    SAMPLES_PER_FRAME,
-)
+from vllm_omni.model_executor.models.zonos3_small.constants import NUM_CODEBOOKS, SAMPLE_RATE_HZ, SAMPLES_PER_FRAME
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
@@ -54,17 +50,15 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 BOUNDARY_HOLDBACK_FRAMES = 1
-EXTERNAL_RESAMPLE_RATIO = 735
-INTERNAL_RESAMPLE_RATIO = 736
 TO_EXTERNAL_KERNEL_TAPS = 770
-INTERNAL_SAMPLES_PER_FRAME = 2944
-
-LATENT_DIMENSION = 1024
-SEMANTIC_DIMENSION = 768
-CONVNEXT_HIDDEN_DIMENSION = 2048
-CONVNEXT_DEPTH = 4
-RESIDUAL_CODEBOOK_COUNT = NUM_CODEBOOKS - 1
-STAGE_PATCH_SIZE = 2
+ISTFT_HEAD_DEPTH = 8
+ISTFT_HEAD_WIDTH = 768
+ISTFT_FFT_SIZES = (736, 2208)
+ISTFT_HOP_SAMPLES = 184
+ISTFT_MIXER_KERNEL_SIZE = 127
+MAX_SPECTRAL_MAGNITUDE = 1e2
+ISTFT_HEAD_LAYER_NORM_EPSILON = 1e-6
+INVERSE_FFT_FRAMES = 1024
 HEAD_FRAMES_PER_CODE_FRAME = INTERNAL_SAMPLES_PER_FRAME // ISTFT_HOP_SAMPLES
 HEAD_FRAMES_PER_BLOCK = INTERNAL_RESAMPLE_RATIO // ISTFT_HOP_SAMPLES
 
@@ -77,24 +71,6 @@ TAIL_CONTEXT_BLOCKS = math.ceil(
     / INTERNAL_RESAMPLE_RATIO
 )
 
-SMALL_STAGE = TransformerStageSpec(
-    input_dimension=768,
-    model_dimension=768,
-    output_dimension=384,
-    head_count=12,
-    layer_count=12,
-    feedforward_dimension=3072,
-    context_frames=480,
-)
-LARGE_STAGE = TransformerStageSpec(
-    input_dimension=1280,
-    model_dimension=1280,
-    output_dimension=1024,
-    head_count=20,
-    layer_count=32,
-    feedforward_dimension=5120,
-    context_frames=150,
-)
 DECODER_TRANSFORMER_STAGES: tuple[TransformerStageSpec, ...] = (
     replace(LARGE_STAGE, input_dimension=1024, output_dimension=1280),
     replace(SMALL_STAGE, input_dimension=640, output_dimension=768, context_frames=300),
@@ -103,7 +79,6 @@ DECODER_TRANSFORMER_STAGES: tuple[TransformerStageSpec, ...] = (
     replace(SMALL_STAGE, input_dimension=384, output_dimension=None),
 )
 
-DECODER_FILE = "codec_decoder.safetensors"
 DECODER_GRAPH_FRAME_MULTIPLE = 8
 MAX_DECODER_GRAPH_FRAMES = 256
 STREAM_GRAPH_CHUNK_SIZES: tuple[int, ...] = (2, 4, 6, 8, 16, 24)
@@ -112,140 +87,81 @@ MAX_STREAM_POOL_SLOTS = 32
 _UNSET_SLOT_POS = -1_000_000
 
 
-def resolve_codec_directory(
-    model_path: str | Path,
-    *,
-    explicit_codec_path: str | None = None,
-    audio_tokenizer_name_or_path: str | None = None,
-) -> Path | None:
-    """Resolve the local ZAC-1 codec directory in priority order.
+def patch_up(hidden_states: torch.Tensor, patch_size: int) -> torch.Tensor:
+    """Unfold channels into ``patch_size`` frames: ``(B, C, T) -> (B, C / p, T * p)``."""
+    batch, channels, frames = hidden_states.shape
+    patched = hidden_states.reshape(batch, channels // patch_size, patch_size, frames)
+    return patched.permute(0, 1, 3, 2).reshape(batch, channels // patch_size, frames * patch_size)
 
-    1. ``explicit_codec_path`` (e.g., from ``hf_overrides`` / ``codec_path``)
-    2. Local subdirectories inside ``model_path`` (``model_path``, ``codec/``, ``autoencoder/``)
-    3. ``audio_tokenizer_name_or_path`` from ``processor_config.json`` or default ``Zyphra/ZAC-1-hf``
-       via ``vllm.transformers_utils.repo_utils.try_to_load_from_cache``.
-    """
-    candidates: list[Path] = []
-    if explicit_codec_path:
-        candidates.append(Path(explicit_codec_path))
-    env_codec_path = os.environ.get("ZONOS3_CODEC_PATH")
-    if env_codec_path:
-        candidates.append(Path(env_codec_path))
 
-    base = Path(model_path)
-    if base.exists():
-        candidates.extend([base, base / "zonos3", base / "codec", base / "autoencoder"])
-        proc_cfg = base / "processor_config.json"
-        if proc_cfg.is_file() and not audio_tokenizer_name_or_path:
-            try:
-                data = json.loads(proc_cfg.read_text(encoding="utf-8"))
-                tok_cfg = data.get("audio_tokenizer")
-                if isinstance(tok_cfg, dict):
-                    audio_tokenizer_name_or_path = tok_cfg.get("audio_tokenizer_name_or_path")
-            except (OSError, ValueError):
-                logger.debug("Could not parse processor_config.json at %s", proc_cfg)
-
-    for cand in candidates:
-        if (cand / DECODER_FILE).is_file() or (cand / "autoencoder" / "generator.pt").is_file():
-            return cand
-
-    repo_id = audio_tokenizer_name_or_path or DEFAULT_AUDIO_TOKENIZER_REPO
-    repo_path = Path(repo_id)
-    if repo_path.is_dir():
-        return repo_path
-    cached = try_to_load_from_cache(repo_id, DECODER_FILE)
-    if isinstance(cached, str) and Path(cached).is_file():
-        return Path(cached).parent
-    try:
-        from vllm_omni.transformers_utils.repo_utils import hf_api
-
-        downloaded = hf_api().snapshot_download(
-            repo_id=repo_id,
-            allow_patterns=[
-                DECODER_FILE,
-                "codec_encoder.safetensors",
-                "teacher.safetensors",
-                "*.json",
-            ],
+def inverse_stft(spectrum: torch.Tensor, fft_size: int, window: torch.Tensor, sample_count: int) -> torch.Tensor:
+    """Fixed-batch-size inverse STFT avoiding per-length cuFFT plan compilation stalls."""
+    batch_size, bin_count, frame_count = spectrum.shape
+    rows = batch_size * frame_count
+    padded_rows = -(-rows // INVERSE_FFT_FRAMES) * INVERSE_FFT_FRAMES
+    frames = spectrum.new_zeros((padded_rows, bin_count))
+    frames[:rows].view(batch_size, frame_count, bin_count).copy_(spectrum.transpose(1, 2))
+    signal = torch.empty((padded_rows, fft_size), dtype=window.dtype, device=spectrum.device)
+    for start in range(0, padded_rows, INVERSE_FFT_FRAMES):
+        torch.fft.irfft(
+            frames[start : start + INVERSE_FFT_FRAMES],
+            fft_size,
+            out=signal[start : start + INVERSE_FFT_FRAMES],
         )
-        dl_path = Path(downloaded)
-        if (dl_path / DECODER_FILE).is_file():
-            return dl_path
-    except (OSError, ValueError) as exc:
-        logger.debug("Could not download ZAC-1 codec repo %s: %s", repo_id, exc)
-    return None
+    windowed = signal[:rows].view(batch_size, frame_count, fft_size) * window
+    output_size = (1, fft_size + ISTFT_HOP_SAMPLES * (frame_count - 1))
+    overlapped = F.fold(
+        windowed.transpose(1, 2), output_size, kernel_size=(1, fft_size), stride=(1, ISTFT_HOP_SAMPLES)
+    ).view(batch_size, -1)
+    envelope = F.fold(
+        window.pow(2)[None, :, None].expand(1, fft_size, frame_count),
+        output_size,
+        kernel_size=(1, fft_size),
+        stride=(1, ISTFT_HOP_SAMPLES),
+    ).view(1, -1)
+    start = fft_size // 2
+    return overlapped[:, start : start + sample_count] / envelope[:, start : start + sample_count]
 
 
-class SemanticResidualQuantizer(nn.Module):
-    """One semantic codebook decoded through a ConvNeXt head plus nine residual codebooks."""
+class IstftHead(nn.Module):
+    """ConvNeXt trunk, two-resolution log-magnitude and phase iSTFT, FIR branch mixer."""
 
-    def __init__(
-        self,
-        n_residual: int = RESIDUAL_CODEBOOK_COUNT,
-        codebook_size: int = CODEBOOK_SIZE,
-        codebook_dim: int = CODEBOOK_DIMENSION,
-        width: int = SEMANTIC_DIMENSION,
-        hidden: int = CONVNEXT_HIDDEN_DIMENSION,
-        depth: int = CONVNEXT_DEPTH,
-        latent_dim: int = LATENT_DIMENSION,
-        kernel: int = CONVNEXT_KERNEL_SIZE,
-    ) -> None:
+    def __init__(self, convnext_hidden_channels: int) -> None:
         super().__init__()
-        self.semantic_quantizer = FactorizedVectorQuantizer(width, codebook_size, codebook_dim)
-        self.residual_quantizers = nn.ModuleList(
-            FactorizedVectorQuantizer(latent_dim, codebook_size, codebook_dim) for _ in range(n_residual)
+        self.blocks = nn.ModuleList(
+            ConvNeXtBlock(ISTFT_HEAD_WIDTH, convnext_hidden_channels) for _ in range(ISTFT_HEAD_DEPTH)
         )
-        self.semantic_head = nn.Sequential(
-            *(ConvNeXtBlock(width, hidden, kernel) for _ in range(depth)),
-            nn.Conv1d(width, latent_dim, 1),
+        self.norm = nn.LayerNorm(ISTFT_HEAD_WIDTH, eps=ISTFT_HEAD_LAYER_NORM_EPSILON)
+        self.outs = nn.ModuleList(nn.Linear(ISTFT_HEAD_WIDTH, fft_size + 2) for fft_size in ISTFT_FFT_SIZES)
+        self.mixer = nn.Conv1d(
+            len(ISTFT_FFT_SIZES),
+            1,
+            ISTFT_MIXER_KERNEL_SIZE,
+            padding=ISTFT_MIXER_KERNEL_SIZE // 2,
+            bias=False,
         )
 
-    def decode(
-        self,
-        codes: torch.Tensor,
-        history: torch.Tensor | None = None,
-        slot_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Map ``(B, 10, T)`` codes to ``(B, 1024, T)`` acoustic latent."""
-        sem = self.semantic_quantizer.decode(codes[:, 0])
-        blocks = self.semantic_head[:-1]
-        if history is None:
-            sem = convnext_stack(blocks, sem).transpose(1, 2)
-        else:
-            sem = _stream_convnext(blocks, sem, history, slot_ids)
-        latent = self.semantic_head[-1](sem)
-        for codebook_index, residual_quantizer in enumerate(self.residual_quantizers):
-            latent = latent + residual_quantizer.decode(codes[:, codebook_index + 1])
-        return latent
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        first_block = self.blocks[0]
+        assert isinstance(first_block, ConvNeXtBlock)
+        frame_states = convnext_stack(self.blocks, hidden_states.to(first_block.pwconv1.weight.dtype))
+        return self.synthesize(self.spectra(frame_states), frame_states.shape[1] * ISTFT_HOP_SAMPLES)
 
-    def encode_residual(self, latent: torch.Tensor, semantic_prediction: torch.Tensor) -> torch.Tensor:
-        """Quantize ``latent - semantic_prediction`` into ``(B, 9, T)`` residual codes in FP32."""
-        residual = latent.float() - semantic_prediction.float()
-        residual_codes: list[torch.Tensor] = []
-        for residual_quantizer in self.residual_quantizers:
-            codes, quantized = residual_quantizer.encode(residual)
-            residual_codes.append(codes)
-            residual = residual - quantized
-        return torch.stack(residual_codes, dim=1)
+    def spectra(self, frame_states: torch.Tensor) -> list[torch.Tensor]:
+        normalized_states = self.norm(frame_states.float())
+        spectra: list[torch.Tensor] = []
+        for projection in self.outs:
+            log_magnitude, phase = projection(normalized_states).transpose(1, 2).chunk(2, dim=1)
+            magnitude = torch.exp(log_magnitude).clamp(max=MAX_SPECTRAL_MAGNITUDE)
+            spectra.append(torch.polar(magnitude, phase))
+        return spectra
 
-
-def _stream_convnext(
-    blocks: nn.ModuleList | nn.Sequential,
-    x: torch.Tensor,
-    history: torch.Tensor,
-    slot_ids: torch.Tensor | None,
-) -> torch.Tensor:
-    for block, cache in zip(blocks, history, strict=True):
-        prev = cache if slot_ids is None else cache.index_select(0, slot_ids)
-        full = torch.cat((prev.to(x.dtype), x), dim=-1)
-        conv = block.dwconv
-        x = block.add_pointwise(x, F.conv1d(full, conv.weight, conv.bias, groups=conv.groups))
-        tail = full[..., -cache.shape[-1] :].detach()
-        if slot_ids is None:
-            cache.copy_(tail)
-        else:
-            cache.index_copy_(0, slot_ids, tail)
-    return x
+    def synthesize(self, spectra: list[torch.Tensor], sample_count: int) -> torch.Tensor:
+        branch_waveforms: list[torch.Tensor] = []
+        for fft_size, spectrum in zip(ISTFT_FFT_SIZES, spectra, strict=True):
+            window = torch.hann_window(fft_size, periodic=True, device=spectrum.device)
+            branch_waveforms.append(inverse_stft(spectrum, fft_size, window, sample_count))
+        return self.mixer(torch.stack(branch_waveforms, dim=1))[:, 0]
 
 
 class _StreamBuffers:
@@ -430,8 +346,7 @@ class Zonos3CodecDecoder(nn.Module):
 
     def _run_trunk(self, codes: torch.Tensor) -> torch.Tensor:
         """Map ``codes (B, 10, T)`` -> 240 Hz ``(B, 768, T * 16)`` trunk states."""
-        latent = self.quantizer.decode(codes).to(self._compute_dtype)
-        hidden = latent
+        hidden = self.quantizer.decode(codes).to(self._compute_dtype)
         for idx, stage in enumerate(self.transformer_stages):
             hidden = stage(hidden)
             if idx < len(self.transformer_stages) - 1:
@@ -526,7 +441,7 @@ class Zonos3CodecDecoder(nn.Module):
             if s_idx < len(self.transformer_stages) - 1:
                 hidden = patch_up(hidden, STAGE_PATCH_SIZE)
 
-        return _stream_convnext(self.head.blocks, hidden, cache.head_hist, slot_ids)
+        return stream_convnext(self.head.blocks, hidden, cache.head_hist, slot_ids)
 
     def _run_streaming_trunk_pooled_graphed(
         self,

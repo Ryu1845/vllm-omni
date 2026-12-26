@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,12 +14,6 @@ import torch.nn.functional as F
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.lora.capability import audit_merged_lora_registries
 from vllm_omni.model_executor.models.registry import _OMNI_MODELS
-from vllm_omni.model_executor.models.zonos3_small.attnres import (
-    attnres_bank_store,
-    attnres_mix_reference,
-    attnres_mix_rms_norm,
-    qk_norm_rope,
-)
 from vllm_omni.model_executor.models.zonos3_small.constants import (
     AUDIO_EOS_TOKEN_ID,
     AUDIO_PAD_TOKEN_ID,
@@ -26,11 +21,23 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     BOS_TOKEN_ID,
     EOS_TOKEN_ID,
     NUM_CODEBOOKS,
+    SAMPLE_RATE_HZ,
+    SAMPLES_PER_FRAME,
     SYSTEM_TOKEN_ID,
     TEXT_VOCAB_SIZE,
     TTS_TOKEN_ID,
+    compressed_rows,
 )
-from vllm_omni.model_executor.models.zonos3_small.prompt import (
+from vllm_omni.model_executor.models.zonos3_small.kernels import (
+    attnres_bank_store,
+    attnres_mix_reference,
+    attnres_mix_rms_norm,
+    qk_norm_rope,
+    sample_audio_rows,
+    sample_text_tokens,
+    softcap_logits,
+)
+from vllm_omni.model_executor.models.zonos3_small.processing import (
     ChatTurn,
     Mode,
     Reference,
@@ -45,20 +52,14 @@ from vllm_omni.model_executor.models.zonos3_small.prompt import (
     shear,
     text_mask,
 )
-from vllm_omni.model_executor.models.zonos3_small.refcomp import (
+from vllm_omni.model_executor.models.zonos3_small.reference_encoder import (
     RefcompDequantizer,
     RefcompModule,
     apply_interleaved_rope,
-    compressed_rows,
     frame_index_mixed,
     group_frames,
     rope_table,
     segment_positions,
-)
-from vllm_omni.model_executor.models.zonos3_small.sampling import (
-    sample_audio_rows,
-    sample_text_tokens,
-    softcap_logits,
 )
 from vllm_omni.transformers_utils.configs.zonos3_small import Zonos3SmallConfig
 
@@ -163,6 +164,22 @@ def test_continue_prefers_audio_codes_to_reference() -> None:
     assert mode is Mode.AUDIO
     torch.testing.assert_close(prefix, codes)
     torch.testing.assert_close(rows.tokens[2:, :NUM_CODEBOOKS], shear(codes, closed=False))
+
+
+def test_wave_encoder_only_handles_context() -> None:
+    from vllm_omni.model_executor.models.zonos3_small.zonos3_model import Zonos3SmallForConditionalGeneration
+
+    latents = torch.zeros(2, 32)
+    codes = torch.zeros(2, NUM_CODEBOOKS, dtype=torch.int16)
+    model = Mock()
+    model._wave_encoder.encode.return_value = latents
+    model._codec_encoder.encode_waveform.return_value = codes
+    encode = Zonos3SmallForConditionalGeneration.encode_waveform
+    wav = torch.zeros(2 * SAMPLES_PER_FRAME)
+    assert encode(model, wav, SAMPLE_RATE_HZ, for_context=True) is latents
+    assert encode(model, wav, SAMPLE_RATE_HZ, for_context=False) is codes
+    model._wave_encoder = None
+    assert encode(model, wav, SAMPLE_RATE_HZ, for_context=True) is codes
 
 
 def test_attnres_mix_rms_norm_parity() -> None:
@@ -317,7 +334,7 @@ def test_wave_encoder_and_refcomp_x_asr(tmp_path) -> None:
 
     from safetensors.torch import save_file
 
-    from vllm_omni.model_executor.models.zonos3_small.wave_encoder import WAVE_ENCODER_FILE, load_wave_encoder
+    from vllm_omni.model_executor.models.zonos3_small.reference_encoder import WAVE_ENCODER_FILE, load_wave_encoder
 
     cfg_legacy = Zonos3SmallConfig()
     assert cfg_legacy.refcomp_x_user == 8
@@ -445,7 +462,7 @@ def test_nvfp4_fused_checkpoint_layout() -> None:
 
 @pytest.mark.parametrize("prefix_len", [0, 3, 14])
 def test_continue_prefix_controls(prefix_len: int) -> None:
-    from vllm_omni.model_executor.models.zonos3_small.sampling import (
+    from vllm_omni.model_executor.models.zonos3_small.kernels import (
         build_prefix_force_table,
         compute_audio_step_controls,
     )
@@ -475,13 +492,13 @@ def test_continue_prefix_controls(prefix_len: int) -> None:
 
 
 def test_resolve_codec_directory(tmp_path, monkeypatch) -> None:
-    from vllm_omni.model_executor.models.zonos3_small import codec_decoder
+    from vllm_omni.model_executor.models.zonos3_small import audio_tokenizer
 
     monkeypatch.delenv("ZONOS3_CODEC_PATH", raising=False)
     model_dir = tmp_path / "model"
     (model_dir / "zonos3").mkdir(parents=True)
-    (model_dir / "zonos3" / codec_decoder.DECODER_FILE).write_bytes(b"")
-    assert codec_decoder.resolve_codec_directory(model_dir) == model_dir / "zonos3"
+    (model_dir / "zonos3" / audio_tokenizer.DECODER_FILE).write_bytes(b"")
+    assert audio_tokenizer.resolve_codec_directory(model_dir) == model_dir / "zonos3"
 
     hf_only = tmp_path / "hf_only"
     hf_only.mkdir()
@@ -489,15 +506,15 @@ def test_resolve_codec_directory(tmp_path, monkeypatch) -> None:
     (hf_only / "config.json").write_text("{}", encoding="utf-8")
     dl_dir = tmp_path / "downloaded"
     dl_dir.mkdir()
-    (dl_dir / codec_decoder.DECODER_FILE).write_bytes(b"")
+    (dl_dir / audio_tokenizer.DECODER_FILE).write_bytes(b"")
 
     class _FakeApi:
         def snapshot_download(self, **kwargs):
             return str(dl_dir)
 
-    monkeypatch.setattr(codec_decoder, "try_to_load_from_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(audio_tokenizer, "try_to_load_from_cache", lambda *a, **kw: None)
     monkeypatch.setattr("vllm_omni.transformers_utils.repo_utils.hf_api", lambda: _FakeApi())
-    assert codec_decoder.resolve_codec_directory(hf_only) == dl_dir
+    assert audio_tokenizer.resolve_codec_directory(hf_only) == dl_dir
 
 
 def test_multimodal_processor_uses_refcomp_x_asr() -> None:
@@ -561,10 +578,10 @@ def test_biased_logits_router_handles_nonfinite_logits() -> None:
 def test_backbone_load_weights_fuses_router_and_biases(monkeypatch: pytest.MonkeyPatch) -> None:
     from torch import nn
 
-    from vllm_omni.model_executor.models.zonos3_small import backbone as backbone_mod
+    from vllm_omni.model_executor.models.zonos3_small import zonos3_model
 
-    monkeypatch.setattr(backbone_mod, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(backbone_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(zonos3_model, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(zonos3_model, "get_tensor_model_parallel_world_size", lambda: 1)
 
     class _DummyBackbone(nn.Module):
         def __init__(self) -> None:
@@ -585,7 +602,7 @@ def test_backbone_load_weights_fuses_router_and_biases(monkeypatch: pytest.Monke
     bal = torch.tensor([0.25, -0.5, 1.0])
     temp = torch.tensor([1.0, 2.0, 3.0, 4.0])
 
-    loaded = backbone_mod.Zonos3Backbone.load_backbone_weights(
+    loaded = zonos3_model.Zonos3Backbone.load_backbone_weights(
         dummy,  # type: ignore[arg-type]
         [
             ("model.layers.0.mlp.gate.balancing_biases", bal),
