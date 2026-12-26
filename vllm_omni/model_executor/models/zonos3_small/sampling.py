@@ -7,13 +7,16 @@ from __future__ import annotations
 import numpy as np
 import torch
 import torch.nn.functional as F
+from vllm._custom_ops import apply_repetition_penalties
 
 from vllm_omni.model_executor.models.zonos3_small.constants import (
     AUDIO_EOS_TOKEN_ID,
     AUDIO_PAD_TOKEN_ID,
     AUDIO_VOCAB_SIZE,
+    CODEBOOK_SIZE,
     LOGIT_SOFTCAP,
     NUM_CODEBOOKS,
+    REPETITION_CODEBOOKS,
 )
 
 
@@ -75,6 +78,8 @@ def sample_audio_rows(
     *,
     force_codes: torch.Tensor,
     allow_eoa: torch.Tensor,
+    recent_codes: torch.Tensor,
+    repetition_penalty: torch.Tensor,
     temperature: torch.Tensor,
     top_k: torch.Tensor,
     top_p: torch.Tensor,
@@ -97,6 +102,12 @@ def sample_audio_rows(
     logits = softcap_logits(raw_logits, softcap)
     logits[:, AUDIO_PAD_TOKEN_ID] = float("-inf")
     logits[:, AUDIO_EOS_TOKEN_ID].masked_fill_(~allow_eoa.reshape(-1), float("-inf"))
+
+    seen = torch.zeros_like(logits, dtype=torch.bool)
+    active = seen.view(bsz, NUM_CODEBOOKS, -1)[:, :REPETITION_CODEBOOKS]
+    active.scatter_(2, recent_codes[:, :, :REPETITION_CODEBOOKS].transpose(1, 2).long(), True)
+    seen[:, CODEBOOK_SIZE:] = False
+    apply_repetition_penalties(logits, seen, seen, repetition_penalty.repeat_interleave(NUM_CODEBOOKS))
     sampled = _sample_from_logits(logits, temperature, top_k, top_p, seeds, step_counters, num_filtered, NUM_CODEBOOKS)
     return torch.where(force_codes >= 0, force_codes, sampled.view(bsz, NUM_CODEBOOKS))
 

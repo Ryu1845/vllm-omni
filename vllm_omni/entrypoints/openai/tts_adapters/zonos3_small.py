@@ -62,6 +62,11 @@ class Zonos3SmallTTSAdapter(ARTTSAdapter):
             raise RuntimeError("zonos3_small serving requires an AR engine client")
         return Zonos3TextTokenizer.from_pretrained(engine_client.model_config.model)
 
+    @cached_property
+    def _audio_defaults(self) -> dict[str, object]:
+        config = getattr(self.ctx.engine_client, "model_config", None)
+        return config.get_diff_sampling_param() if config is not None else {}
+
     def _validate_reference_codes(self, rows: list[list[int]]) -> str | None:
         if len(rows) != NUM_CODEBOOKS:
             return f"'ref_audio_codes' must have {NUM_CODEBOOKS} codebook rows, got {len(rows)}"
@@ -176,9 +181,12 @@ class Zonos3SmallTTSAdapter(ARTTSAdapter):
 
         if request.seed is not None:
             info["seed"] = int(request.seed)
-        for key in ("temperature", "top_p", "top_k"):
-            if key in extra and extra[key] is not None:
-                info[key] = extra[key]
+        for key in ("temperature", "top_p", "top_k", "repetition_penalty"):
+            value = extra.get(key)
+            if value is None:
+                value = self._audio_defaults.get(key)
+            if value is not None:
+                info[key] = value
 
         prompt: dict[str, object] = dict(tokens_input(prompt_token_ids=[0] * n_rows))
         prompt["additional_information"] = info

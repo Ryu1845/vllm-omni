@@ -259,6 +259,8 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         buf.slot_temperature[req_index] = temperature
         buf.slot_top_k[req_index] = top_k
         buf.slot_top_p[req_index] = top_p
+        buf.slot_repetition_penalty[req_index] = sampling_value("repetition_penalty", 1.0)
+        buf.slot_shear_ring[req_index].fill_(AUDIO_PAD_TOKEN_ID)
         buf.slot_seed[req_index] = seed
         buf.slot_step[req_index] = 0
         buf.slot_span_end[req_index] = -1

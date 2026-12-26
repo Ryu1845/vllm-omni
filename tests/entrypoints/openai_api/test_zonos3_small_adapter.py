@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
@@ -95,7 +97,10 @@ async def test_adapter_build_history_and_ref_codes_no_voice_collision() -> None:
         parse_history_turns,
     )
 
-    adapter = _make_adapter()
+    defaults = {"temperature": 0.75, "top_p": 0.69, "top_k": 80, "repetition_penalty": 2.4, "max_tokens": 2048}
+    config = SimpleNamespace(get_diff_sampling_param=lambda: defaults)
+    ctx = SpeechServingContext(server=object(), engine_client=SimpleNamespace(model_config=config))
+    adapter = Zonos3SmallTTSAdapter(ctx)
     adapter._tokenizer = Zonos3TextTokenizer(_FakeHFTok())
 
     ref_codes = [[1, 2, 3, 4] for _ in range(NUM_CODEBOOKS)]
@@ -109,13 +114,16 @@ async def test_adapter_build_history_and_ref_codes_no_voice_collision() -> None:
         instructions=None,
         max_new_tokens=64,
         seed=7,
-        extra_params={"history": history},
+        extra_params={"history": history, "temperature": 0.0, "top_k": -1},
     )
     prepared = await adapter.build(req, sampling_params_list=[], has_inline_ref_audio=False)
     info = prepared.prompt["additional_information"]
     assert isinstance(info, dict)
     assert "voice_name" not in info
     assert info["history"] == history
+    assert (info["temperature"], info["top_k"]) == (0.0, -1)
+    assert (info["top_p"], info["repetition_penalty"]) == (0.69, 2.4)
+    assert "max_tokens" not in info
 
     import torch
 

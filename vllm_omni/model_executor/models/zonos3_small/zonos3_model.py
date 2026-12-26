@@ -56,6 +56,7 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     END_TOKEN_ID,
     FRAME_WIDTH,
     NUM_CODEBOOKS,
+    REPETITION_WINDOW,
     SAMPLE_RATE_HZ,
     TEXT_PAD_TOKEN_ID,
     TEXT_VOCAB_SIZE,
@@ -503,8 +504,9 @@ class Zonos3Buffers:
         self.slot_max_steps = torch.full((max_num_seqs + 1,), 9000, dtype=torch.int64, device=device)
         self.slot_stop_token = torch.full((max_num_seqs + 1,), END_TOKEN_ID, dtype=torch.int64, device=device)
         self.slot_finished = torch.zeros(max_num_seqs + 1, dtype=torch.bool, device=device)
-        self.slot_shear_ring = torch.zeros(
-            (max_num_seqs + 1, NUM_CODEBOOKS, NUM_CODEBOOKS), dtype=torch.int16, device=device
+        self.slot_repetition_penalty = torch.ones_like(self.slot_temperature)
+        self.slot_shear_ring = torch.full(
+            (max_num_seqs + 1, REPETITION_WINDOW, NUM_CODEBOOKS), AUDIO_PAD_TOKEN_ID, dtype=torch.int16, device=device
         )
         self.slot_prefix_force = torch.full(
             (max_num_seqs + 1, NUM_CODEBOOKS - 1, NUM_CODEBOOKS), -1, dtype=torch.int64, device=device
@@ -786,6 +788,8 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
                 self.lm_head.weight,
                 force_codes=force_codes,
                 allow_eoa=allow_eoa,
+                recent_codes=buf.slot_shear_ring[s_slots],
+                repetition_penalty=buf.slot_repetition_penalty[s_slots],
                 temperature=temp,
                 top_k=top_k,
                 top_p=top_p,
@@ -802,14 +806,14 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
             upd_end = torch.where(active_audio & (cur_end < 0) & any_eoa, new_end, cur_end)
             buf.slot_span_end[s_slots] = upd_end
 
-            write_row = steps % NUM_CODEBOOKS
+            write_row = steps % REPETITION_WINDOW
             cur_ring = buf.slot_shear_ring[s_slots, write_row]
             buf.slot_shear_ring[s_slots, write_row] = torch.where(
-                active[:, None], audio_codes.to(torch.int16), cur_ring
+                active_audio[:, None], audio_codes.to(torch.int16), cur_ring
             )
             frame_idx = steps - (NUM_CODEBOOKS - 1)
             emit_frame = active_audio & (frame_idx >= 0) & ((upd_end < 0) | (frame_idx < upd_end))
-            ring_rows = (frame_idx[:, None] + cb) % NUM_CODEBOOKS
+            ring_rows = (frame_idx[:, None] + cb) % REPETITION_WINDOW
             unsheared = buf.slot_shear_ring[s_slots[:, None], ring_rows, cb]
             sentinel = torch.full_like(unsheared, -1)
             buf.emitted_audio_frame[:n_sample].copy_(torch.where(emit_frame[:, None], unsheared, sentinel))

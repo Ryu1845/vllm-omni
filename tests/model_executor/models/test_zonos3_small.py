@@ -21,6 +21,7 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     BOS_TOKEN_ID,
     EOS_TOKEN_ID,
     NUM_CODEBOOKS,
+    REPETITION_WINDOW,
     SAMPLE_RATE_HZ,
     SAMPLES_PER_FRAME,
     SYSTEM_TOKEN_ID,
@@ -274,6 +275,37 @@ def test_sampling_filters_keep_only_unique_maximum(top_k: int, top_p: float) -> 
     torch.testing.assert_close(tokens, torch.arange(size, device=device))
 
 
+def test_audio_repetition_penalty_is_per_codebook_and_counts_each_code_once() -> None:
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    weight = torch.full((NUM_CODEBOOKS, AUDIO_VOCAB_SIZE, 1), -10.0, device=device)
+    weight[:, 7, 0] = 1.0
+    weight[:, 8, 0] = 0.6
+    weight[1, 7:9, 0] = torch.tensor([-1.0, -2.0], device=device)
+    weight[2, 8, 0] = 0.25
+    weight[4, AUDIO_EOS_TOKEN_ID, 0] = 1.2
+    history = torch.full((2, REPETITION_WINDOW, NUM_CODEBOOKS), 7, dtype=torch.int16, device=device)
+    history[:, :, 3] = AUDIO_PAD_TOKEN_ID
+    history[:, :, 4] = AUDIO_EOS_TOKEN_ID
+    codes = sample_audio_rows(
+        torch.ones((2, 1), device=device),
+        weight.flatten(0, 1),
+        force_codes=torch.full((2, NUM_CODEBOOKS), -1, device=device),
+        allow_eoa=torch.ones((2, NUM_CODEBOOKS), dtype=torch.bool, device=device),
+        recent_codes=history,
+        repetition_penalty=torch.tensor([2.4, 1.0], device=device),
+        temperature=torch.zeros(2, device=device),
+        top_k=torch.full((2,), -1, device=device),
+        top_p=torch.ones(2, device=device),
+        seeds=torch.arange(2, device=device),
+        step_counters=torch.full((2,), REPETITION_WINDOW, device=device),
+        num_filtered=0,
+    )
+    assert codes.tolist() == [
+        [8, 8, 7, 7, AUDIO_EOS_TOKEN_ID, 8, 7, 7, 7, 7],
+        [7, 7, 7, 7, AUDIO_EOS_TOKEN_ID, 7, 7, 7, 7, 7],
+    ]
+
+
 def test_seeded_sampling_preserves_masks_and_draws_across_mixed_batches() -> None:
     torch.manual_seed(42)
     bsz, d = 3, 32
@@ -296,7 +328,15 @@ def test_seeded_sampling_preserves_masks_and_draws_across_mixed_batches() -> Non
             step_counters=torch.tensor([0, 1, 2], device=device),
             num_filtered=num_filtered,
         )
-        codes = sample_audio_rows(h, audio_w, force_codes=force, allow_eoa=allow_eoa, **params)
+        codes = sample_audio_rows(
+            h,
+            audio_w,
+            force_codes=force,
+            allow_eoa=allow_eoa,
+            recent_codes=torch.full((bsz, REPETITION_WINDOW, NUM_CODEBOOKS), AUDIO_PAD_TOKEN_ID, device=device),
+            repetition_penalty=torch.ones(bsz, device=device),
+            **params,
+        )
         tokens = sample_text_tokens(h, text_w, allowed_mask=plain_mask, **params)
         assert int(codes[0, 0]) == 123
         assert not bool((codes == AUDIO_PAD_TOKEN_ID).any())
