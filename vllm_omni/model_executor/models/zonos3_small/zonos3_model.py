@@ -18,8 +18,8 @@ from vllm.distributed import (
 )
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.logger import init_logger
-from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -35,12 +35,13 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid, SupportsMultiModal
+from vllm.model_executor.models.qwen3 import Qwen3MLP
 from vllm.model_executor.models.utils import is_pp_missing_parameter
+from vllm.models.kimi_k3.nvidia.ops import attn_res
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
 
-from vllm_omni.model_executor.models.haru.gdn_pdl import enable_haru_pdl_chains
 from vllm_omni.model_executor.models.haru.router import BiasedLogitsTopKRouter
 from vllm_omni.model_executor.models.zonos3_small.audio_tokenizer import (
     Zonos3CodecEncoder,
@@ -58,15 +59,6 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     TEXT_PAD_TOKEN_ID,
     TEXT_VOCAB_SIZE,
 )
-from vllm_omni.model_executor.models.zonos3_small.kernels import (
-    attnres_bank_store,
-    attnres_mix_rms_norm,
-    compute_audio_step_controls,
-    qk_norm_rope,
-    register_zonos3_sm90_skinny_gemm_plans,
-    sample_audio_rows,
-    sample_text_tokens,
-)
 from vllm_omni.model_executor.models.zonos3_small.processing import (
     MASK_NAMES,
     Zonos3SmallDummyInputsBuilder,
@@ -79,11 +71,17 @@ from vllm_omni.model_executor.models.zonos3_small.reference_encoder import (
     RefcompDequantizer,
     RefcompModule,
     WaveEncoder,
+    apply_interleaved_rope,
     load_wave_encoder,
     resolve_wave_encoder_path,
     rope_table,
 )
-from vllm_omni.quantization.flashinfer_moe import build_fused_moe
+from vllm_omni.model_executor.models.zonos3_small.sampling import (
+    compute_audio_step_controls,
+    sample_audio_rows,
+    sample_text_tokens,
+    softcap_logits,
+)
 from vllm_omni.transformers_utils.configs.zonos3_small import Zonos3SmallConfig
 
 if TYPE_CHECKING:
@@ -92,6 +90,22 @@ if TYPE_CHECKING:
     from vllm_omni.model_executor.models.zonos3_small.model_state import Zonos3ModelState
 
 logger = init_logger(__name__)
+
+
+def qk_norm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    temperature: torch.Tensor,
+    rope_cache: torch.Tensor,
+    positions: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply per-head query temperature between non-affine RMSNorm and interleaved RoPE."""
+    shape = (q.shape[-1],)
+    q_norm = F.rms_norm(q.float(), shape, eps=eps) * temperature.abs().view(1, -1, 1)
+    k_norm = F.rms_norm(k.float(), shape, eps=eps)
+    cos, sin = rope_cache[positions.long()].unsqueeze(1).unbind(-1)
+    return apply_interleaved_rope(q_norm, cos, sin).to(q.dtype), apply_interleaved_rope(k_norm, cos, sin).to(k.dtype)
 
 
 class Zonos3Attention(nn.Module):
@@ -173,45 +187,8 @@ class Zonos3Attention(nn.Module):
         return out
 
 
-class Zonos3DenseMLP(nn.Module):
-    """Layer-0 dense SwiGLU MLP."""
-
-    def __init__(
-        self,
-        config: Zonos3SmallConfig,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-    ) -> None:
-        super().__init__()
-        self.gate_up_proj = MergedColumnParallelLinear(
-            input_size=config.hidden_size,
-            output_sizes=[config.intermediate_size, config.intermediate_size],
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.gate_up_proj",
-        )
-        self.act_fn = SiluAndMul()
-        self.down_proj = RowParallelLinear(
-            input_size=config.intermediate_size,
-            output_size=config.hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.down_proj",
-        )
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(hidden_states)
-        out, _ = self.down_proj(self.act_fn(gate_up))
-        return out
-
-
 class Zonos3LatentMoE(nn.Module):
-    """Latent MoE with fused latent+router projection: ``fc1_router_proj (D->R+E)`` -> ``FusedMoE`` -> ``fc2 (R->D)``.
-
-    The checkpoint's ``gate.norm.weight`` is folded into the router rows of ``fc1_router_proj``
-    so each decode step executes a single ``[R+E, D]`` GEMM and multiplies router logits by
-    the ``rstd`` scalar already produced in registers by ``attnres_mix_rms_norm``.
-    """
+    """Fuse the latent and router projections, folding gate norm weights into the router at load time."""
 
     def __init__(
         self,
@@ -247,16 +224,22 @@ class Zonos3LatentMoE(nn.Module):
             mlp=self,
             eplb_state=EplbLayerState() if enable_eplb else None,
         )
-        self.experts = build_fused_moe(
-            vllm_config, router, self.latent_size, config.moe_intermediate_size, prefix=f"{prefix}.experts"
+        self.experts = FusedMoEFactory(
+            num_experts=config.num_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=self.latent_size,
+            intermediate_size=config.moe_intermediate_size,
+            router=router,
+            router_logits_dtype=torch.float32,
+            quant_config=quant_config,
+            prefix=f"{prefix}.experts",
+            enable_eplb=enable_eplb,
         )
 
-    def forward(self, hidden_states: torch.Tensor, rstd: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         raw, _ = self.fc1_router_proj(hidden_states)
-        router_raw = raw[:, self.latent_size :].float()
-        if rstd is None:
-            rstd = torch.rsqrt(hidden_states.float().pow(2).mean(dim=-1) + self.rms_norm_eps)
-        router_logits = router_raw * rstd[: hidden_states.shape[0], None]
+        rstd = torch.rsqrt(hidden_states.float().square().mean(dim=-1, keepdim=True) + self.rms_norm_eps)
+        router_logits = raw[:, self.latent_size :].float() * rstd
         latent = raw[:, : self.latent_size].contiguous()
         routed = self.experts(hidden_states=latent, router_logits=router_logits)
         out, _ = self.fc2_latent_proj(routed)
@@ -274,10 +257,7 @@ class Zonos3DecoderLayer(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        self.layer_idx = layer_idx
         self.is_gdn = config.is_gdn_layer(layer_idx)
-        self.is_moe = config.is_moe_layer(layer_idx)
-        self.rms_norm_eps = config.rms_norm_eps
 
         self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -298,15 +278,45 @@ class Zonos3DecoderLayer(nn.Module):
                 prefix=f"{prefix}.self_attn",
             )
 
-        if self.is_moe:
+        if config.is_moe_layer(layer_idx):
             self.mlp: nn.Module = Zonos3LatentMoE(config, vllm_config=vllm_config, prefix=f"{prefix}.mlp")
         else:
-            self.mlp = Zonos3DenseMLP(config, quant_config=vllm_config.quant_config, prefix=f"{prefix}.mlp")
+            self.mlp = Qwen3MLP(
+                config.hidden_size,
+                config.intermediate_size,
+                config.hidden_act,
+                quant_config=vllm_config.quant_config,
+                prefix=f"{prefix}.mlp",
+            )
 
     def forward_mixer(self, positions: torch.Tensor, normed_x: torch.Tensor) -> torch.Tensor:
         if self.is_gdn:
             return self.linear_attn(normed_x)
         return self.self_attn(positions, normed_x)
+
+
+@torch.library.custom_op("vllm_omni::zonos3_attn_res", mutates_args=())
+def _mix_attn_res(
+    x: torch.Tensor,
+    bank: torch.Tensor,
+    scale: torch.Tensor,
+    query: torch.Tensor,
+    weight: torch.Tensor,
+    completed: int,
+    eps: float,
+) -> torch.Tensor:
+    """Keep vLLM's device capability check outside the compiled model graph."""
+    if x.is_cuda and x.numel():
+        return attn_res(x, None, bank, scale, query, weight, completed, -1, eps, eps)
+    sources = torch.cat((bank[:, :completed], x[:, None]), dim=1).float()
+    scores = F.rms_norm(sources, (x.shape[-1],), eps=eps) @ query.float()
+    mixed = (scores.softmax(dim=1).unsqueeze(-1) * sources).sum(dim=1)
+    return F.rms_norm(mixed, (x.shape[-1],), weight.float(), eps=eps).to(x.dtype)
+
+
+@_mix_attn_res.register_fake
+def _mix_attn_res_fake(x: torch.Tensor, *args: object) -> torch.Tensor:
+    return torch.empty_like(x)
 
 
 class Zonos3Backbone(nn.Module):
@@ -315,112 +325,35 @@ class Zonos3Backbone(nn.Module):
     def __init__(self, config: Zonos3SmallConfig, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         self.config = config
-        self.hidden_size = config.hidden_size
-        self.num_layers = config.num_hidden_layers
-        self.layers_per_block = config.layers_per_block
-        self.num_blocks = config.num_attnres_blocks
-        self.rms_norm_eps = config.rms_norm_eps
-
         self.depth_queries = nn.Parameter(torch.zeros(config.num_attnres_queries, config.hidden_size))
+        self.register_buffer("attnres_scale", torch.ones(config.hidden_size), persistent=False)
         self.layers = nn.ModuleList(
             Zonos3DecoderLayer(config, vllm_config, idx, prefix=f"{prefix}.layers.{idx}")
-            for idx in range(self.num_layers)
+            for idx in range(config.num_hidden_layers)
         )
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        bank: torch.Tensor | None = None,
-        bank_logits: torch.Tensor | None = None,
-        rstd_buf: torch.Tensor | None = None,
+    def _mix(
+        self, x: torch.Tensor, bank: torch.Tensor, completed: int, query_idx: int, norm: nn.RMSNorm
     ) -> torch.Tensor:
-        """Run all 48 layers with cached-logit Block AttnRes mixing; returns final normalized hidden states."""
-        n_rows = hidden_states.shape[0]
-        if bank is None:
-            bank = torch.zeros(
-                (n_rows, self.num_blocks, self.hidden_size),
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
-            )
-        else:
-            bank = bank[:n_rows]
-        if bank_logits is None:
-            bank_logits = torch.empty(
-                (n_rows, self.num_blocks, self.depth_queries.shape[0]),
-                dtype=torch.float32,
-                device=hidden_states.device,
-            )
-        else:
-            bank_logits = bank_logits[:n_rows]
-        if rstd_buf is None:
-            rstd_buf = torch.empty((n_rows,), dtype=torch.float32, device=hidden_states.device)
-        else:
-            rstd_buf = rstd_buf[:n_rows]
+        """Mix completed blocks with the current residual using non-affine input normalization."""
+        query = self.depth_queries[query_idx]
+        eps = self.config.rms_norm_eps
+        return _mix_attn_res(x, bank, self.attnres_scale, query, norm.weight, completed, eps)
 
-        x = hidden_states
-        a_in = torch.empty_like(x)
-        f_in = torch.empty_like(x)
-
-        for layer_idx, layer in enumerate(self.layers):
-            boundary = self.config.starts_attnres_block(layer_idx)
+    def forward(self, positions: torch.Tensor, x: torch.Tensor, bank: torch.Tensor) -> torch.Tensor:
+        bank = bank[: x.shape[0]]
+        completed = 0
+        for i, layer in enumerate(self.layers):
+            boundary = self.config.starts_attnres_block(i)
+            normed = self._mix(x, bank, completed, 2 * i, layer.input_layernorm)
             if boundary:
-                attnres_bank_store(
-                    x,
-                    bank,
-                    bank_logits,
-                    self.depth_queries,
-                    layer_idx // self.layers_per_block,
-                    eps=self.rms_norm_eps,
-                )
-            attn_blocks = self.config.attnres_bank_before_attn(layer_idx)
-            attn_q_idx = 2 * layer_idx
-            attnres_mix_rms_norm(
-                x,
-                bank,
-                attn_blocks,
-                self.depth_queries[attn_q_idx],
-                layer.input_layernorm.weight,
-                out=a_in,
-                eps=self.rms_norm_eps,
-                bank_logits=bank_logits,
-                query_idx=attn_q_idx,
-            )
-            a_out = layer.forward_mixer(positions, a_in)
-            h = a_out if boundary else (x + a_out)
-
-            ffn_blocks = self.config.attnres_bank_before_ffn(layer_idx)
-            ffn_q_idx = 2 * layer_idx + 1
-            attnres_mix_rms_norm(
-                h,
-                bank,
-                ffn_blocks,
-                self.depth_queries[ffn_q_idx],
-                layer.post_attention_layernorm.weight,
-                out=f_in,
-                rstd_out=rstd_buf if layer.is_moe else None,
-                eps=self.rms_norm_eps,
-                bank_logits=bank_logits,
-                query_idx=ffn_q_idx,
-            )
-            f_out = layer.mlp(f_in, rstd_buf) if layer.is_moe else layer.mlp(f_in)
-            x = h + f_out
-
-        out = torch.empty_like(x)
-        final_q_idx = 2 * self.num_layers
-        attnres_mix_rms_norm(
-            x,
-            bank,
-            self.num_blocks,
-            self.depth_queries[final_q_idx],
-            self.norm.weight,
-            out=out,
-            eps=self.rms_norm_eps,
-            bank_logits=bank_logits,
-            query_idx=final_q_idx,
-        )
-        return out
+                bank[:, completed].copy_(x)
+                completed += 1
+            attn = layer.forward_mixer(positions, normed)
+            x = attn if boundary else x + attn
+            x = x + layer.mlp(self._mix(x, bank, completed, 2 * i + 1, layer.post_attention_layernorm))
+        return self._mix(x, bank, completed, -1, self.norm)
 
     def load_backbone_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load HF ``model.*`` backbone weights into vLLM layers, handling fused/swapped tensors."""
@@ -435,6 +368,7 @@ class Zonos3Backbone(nn.Module):
             ".self_attn.k_proj.": (".self_attn.qkvg_proj.", 1),
             ".self_attn.v_proj.": (".self_attn.qkvg_proj.", 2),
             ".self_attn.g_proj.": (".self_attn.qkvg_proj.", 3),
+            ".linear_attn.in_proj_qkv.": (".linear_attn.in_proj_qkvz.", (0, 1, 2)),
             ".linear_attn.in_proj_z.": (".linear_attn.in_proj_qkvz.", 3),
             ".linear_attn.in_proj_b.": (".linear_attn.in_proj_ba.", 0),
             ".linear_attn.in_proj_a.": (".linear_attn.in_proj_ba.", 1),
@@ -510,19 +444,6 @@ class Zonos3Backbone(nn.Module):
             if handled:
                 continue
 
-            if ".linear_attn.in_proj_qkv." in name:
-                param_name = name.replace(".linear_attn.in_proj_qkv.", ".linear_attn.in_proj_qkvz.")
-                if param_name in params_dict:
-                    param = params_dict[param_name]
-                    wl = getattr(param, "weight_loader", default_weight_loader)
-                    key_dim = self.config.linear_num_key_heads * self.config.linear_key_head_dim
-                    val_dim = self.config.linear_num_value_heads * self.config.linear_value_head_dim
-                    q_w, k_w, v_w = loaded_weight.split([key_dim, key_dim, val_dim], dim=0)
-                    wl(param, q_w, 0)
-                    wl(param, k_w, 1)
-                    wl(param, v_w, 2)
-                    loaded.add(param_name)
-                continue
             if is_pp_missing_parameter(name, self):
                 continue
             if name in params_dict:
@@ -542,7 +463,6 @@ class Zonos3Buffers:
         max_num_tokens: int,
         max_num_seqs: int,
         num_attnres_blocks: int,
-        num_attnres_queries: int,
         hidden_size: int,
         dtype: torch.dtype,
         device: torch.device,
@@ -552,11 +472,6 @@ class Zonos3Buffers:
         self.dummy_slot = max_num_seqs
 
         self.attnres_bank = torch.zeros((max_num_tokens, num_attnres_blocks, hidden_size), dtype=dtype, device=device)
-        self.attnres_bank_logits = torch.zeros(
-            (max_num_tokens, num_attnres_blocks, num_attnres_queries), dtype=torch.float32, device=device
-        )
-        self.attnres_rstd = torch.ones((max_num_tokens,), dtype=torch.float32, device=device)
-
         self.token_rows = torch.full(
             (max_num_tokens, FRAME_WIDTH), AUDIO_PAD_TOKEN_ID, dtype=torch.int64, device=device
         )
@@ -571,9 +486,6 @@ class Zonos3Buffers:
         self.sample_is_audio = torch.ones(max_num_seqs, dtype=torch.bool, device=device)
         self.sample_slots = torch.full((max_num_seqs,), self.dummy_slot, dtype=torch.int64, device=device)
         self.sample_text_mask_id = torch.zeros(max_num_seqs, dtype=torch.int64, device=device)
-        self.sampled_audio = torch.full(
-            (max_num_seqs, NUM_CODEBOOKS), AUDIO_PAD_TOKEN_ID, dtype=torch.int64, device=device
-        )
         self.sampled_text = torch.full((max_num_seqs,), TEXT_PAD_TOKEN_ID, dtype=torch.int64, device=device)
         self.sampled_finished = torch.zeros(max_num_seqs, dtype=torch.bool, device=device)
         self.emitted_audio_frame = torch.full((max_num_seqs, NUM_CODEBOOKS), -1, dtype=torch.int16, device=device)
@@ -631,12 +543,9 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
             config = Zonos3SmallConfig(**config.to_dict())
         self.config: Zonos3SmallConfig = config
 
-        register_zonos3_sm90_skinny_gemm_plans()
-
         self.embed_audio_tokens = nn.Embedding(CONTEXT_CODEBOOKS * config.audio_vocab_size, config.hidden_size)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.model = Zonos3Backbone(config, vllm_config=vllm_config, prefix=f"{prefix}.model" if prefix else "model")
-        enable_haru_pdl_chains(self.model)
         self.refcomp = RefcompModule(config)
 
         self.lm_head = nn.Linear(config.hidden_size, NUM_CODEBOOKS * AUDIO_VOCAB_SIZE, bias=False)
@@ -688,7 +597,6 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
                 max_num_tokens=max_tokens,
                 max_num_seqs=max_seqs,
                 num_attnres_blocks=self.config.num_attnres_blocks,
-                num_attnres_queries=self.config.num_attnres_queries,
                 hidden_size=self.config.hidden_size,
                 dtype=model_dtype,
                 device=device,
@@ -778,14 +686,7 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
         rows = torch.where(from_slot[:, None], buf.slot_rows[slots], buf.token_rows[:n_tokens])
         x = self.embed_rows(rows, buf.override_embeds[:n_tokens], buf.override_mask[:n_tokens])
 
-        hidden = self.model(
-            positions,
-            x,
-            bank=buf.attnres_bank,
-            bank_logits=buf.attnres_bank_logits,
-            rstd_buf=buf.attnres_rstd,
-        )
-        return hidden
+        return self.model(positions, x, buf.attnres_bank)
 
     @staticmethod
     def _compute_audio_step_controls(
@@ -893,7 +794,6 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
                 softcap=self.config.final_logit_softcapping,
                 use_gumbel=use_gumbel,
             )
-            buf.sampled_audio[:n_sample].copy_(audio_codes)
 
             is_eoa = audio_codes == AUDIO_EOS_TOKEN_ID
             any_eoa = is_eoa.any(dim=-1)
@@ -954,9 +854,7 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Compute softcapped text logits for standard vLLM text-only / compatibility paths."""
-        logits = self.text_lm_head(hidden_states).float()
-        cap = self.config.final_logit_softcapping
-        return cap * torch.tanh(logits / cap)
+        return softcap_logits(self.text_lm_head(hidden_states), self.config.final_logit_softcapping)
 
     def encode_waveform(self, waveform: torch.Tensor, sample_rate: int, *, for_context: bool) -> torch.Tensor:
         """Use wave latents for context when available. Continuation always needs ZAC-1 codes."""

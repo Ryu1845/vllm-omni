@@ -28,15 +28,6 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     TTS_TOKEN_ID,
     compressed_rows,
 )
-from vllm_omni.model_executor.models.zonos3_small.kernels import (
-    attnres_bank_store,
-    attnres_mix_reference,
-    attnres_mix_rms_norm,
-    qk_norm_rope,
-    sample_audio_rows,
-    sample_text_tokens,
-    softcap_logits,
-)
 from vllm_omni.model_executor.models.zonos3_small.processing import (
     ChatTurn,
     Mode,
@@ -60,6 +51,11 @@ from vllm_omni.model_executor.models.zonos3_small.reference_encoder import (
     group_frames,
     rope_table,
     segment_positions,
+)
+from vllm_omni.model_executor.models.zonos3_small.sampling import (
+    sample_audio_rows,
+    sample_text_tokens,
+    softcap_logits,
 )
 from vllm_omni.transformers_utils.configs.zonos3_small import Zonos3SmallConfig
 
@@ -86,9 +82,6 @@ def test_config_and_registries() -> None:
     assert cfg.is_moe_layer(1) is True
     assert cfg.starts_attnres_block(0) is True
     assert cfg.starts_attnres_block(4) is True
-    assert cfg.attnres_bank_before_attn(0) == 0
-    assert cfg.attnres_bank_before_attn(1) == 1
-    assert cfg.attnres_bank_before_ffn(0) == 1
 
     assert "Zonos3SmallForConditionalGeneration" in _OMNI_MODELS
     assert "Zonos3CodecDecoderStage" in _OMNI_MODELS
@@ -182,42 +175,51 @@ def test_wave_encoder_only_handles_context() -> None:
     assert encode(model, wav, SAMPLE_RATE_HZ, for_context=True) is codes
 
 
-def test_attnres_mix_rms_norm_parity() -> None:
+@torch.inference_mode()
+def test_attnres_block_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.model_executor.models.zonos3_small import zonos3_model
+
     torch.manual_seed(0)
-    n, max_blocks, num_queries, d = 7, 12, 9, 64
-    raw_blocks = torch.randn(n, max_blocks, d, dtype=torch.float32)
-    bank = torch.empty_like(raw_blocks)
-    bank_logits = torch.empty(n, max_blocks, num_queries, dtype=torch.float32)
-    queries = torch.randn(num_queries, d, dtype=torch.float32)
-    for b in range(max_blocks):
-        attnres_bank_store(raw_blocks[:, b], bank, bank_logits, queries, b, eps=1e-5)
 
-    x = torch.randn(n, d, dtype=torch.float32)
-    q_idx = 3
-    query = queries[q_idx]
-    norm_w = torch.randn(d, dtype=torch.float32)
+    class Layer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.input_layernorm = torch.nn.RMSNorm(8)
+            self.post_attention_layernorm = torch.nn.RMSNorm(8)
+            self.mlp = torch.nn.Identity()
 
-    for num_completed in (0, 1, 5, 12):
-        ref_mix = attnres_mix_reference(bank, num_completed, x, query, eps=1e-5)
-        ref_out = F.rms_norm(ref_mix, (d,), norm_w, eps=1e-5)
-        ref_out_rstd = torch.rsqrt(ref_out.pow(2).mean(dim=-1) + 1e-5)
-        rstd_buf = torch.empty(n, dtype=torch.float32)
-        got = attnres_mix_rms_norm(
-            x,
-            bank,
-            num_completed,
-            query,
-            norm_w,
-            bank_logits=bank_logits,
-            query_idx=q_idx,
-            rstd_out=rstd_buf,
-            eps=1e-5,
-        )
-        assert torch.allclose(got, ref_out, atol=1e-5, rtol=1e-5)
-        assert torch.allclose(rstd_buf, ref_out_rstd, atol=1e-5, rtol=1e-5)
+        def forward_mixer(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    config = Zonos3SmallConfig(num_hidden_layers=3, hidden_size=8, block_attnres_block_size=4)
+    monkeypatch.setattr(zonos3_model, "Zonos3DecoderLayer", lambda *args, **kwargs: Layer())
+    model = zonos3_model.Zonos3Backbone(config, vllm_config=Mock())
+    model.depth_queries.normal_()
+    bank = torch.empty(4, 2, 8)
+    x = torch.randn(2, 8)
+    actual = model(torch.arange(2), x, bank)
+    blocks: list[torch.Tensor] = []
+
+    def mix(partial: torch.Tensor, idx: int) -> torch.Tensor:
+        src = torch.stack([*blocks, partial], dim=1)
+        scores = (F.rms_norm(src, (8,), eps=config.rms_norm_eps) * model.depth_queries[idx]).sum(-1)
+        return F.rms_norm((scores.softmax(1).unsqueeze(-1) * src).sum(1), (8,), eps=config.rms_norm_eps)
+
+    for i in range(3):
+        attn = mix(x, 2 * i)
+        if i % 2 == 0:
+            blocks.append(x)
+            x = attn
+        else:
+            x = x + attn
+        x = x + mix(x, 2 * i + 1)
+    torch.testing.assert_close(bank[:2], torch.stack(blocks, dim=1))
+    torch.testing.assert_close(actual, mix(x, -1))
 
 
 def test_qk_norm_rope_parity() -> None:
+    from vllm_omni.model_executor.models.zonos3_small.zonos3_model import qk_norm_rope
+
     torch.manual_seed(1)
     n, hq, hk, d = 5, 8, 2, 64
     q = torch.randn(n, hq, d, dtype=torch.float32)
@@ -234,60 +236,36 @@ def test_qk_norm_rope_parity() -> None:
     assert torch.allclose(got_k, ref_k, atol=1e-5, rtol=1e-5)
 
 
-def test_sampling_masking_and_determinism() -> None:
+@pytest.mark.parametrize("filtered", [False, True])
+def test_sampling_masking_and_determinism(filtered: bool) -> None:
     torch.manual_seed(42)
     bsz, d = 3, 32
-    h = torch.randn(bsz, d)
-    audio_w = torch.randn(NUM_CODEBOOKS * AUDIO_VOCAB_SIZE, d) * 0.1
-    text_w = torch.randn(TEXT_VOCAB_SIZE, d) * 0.1
-
-    force = torch.full((bsz, NUM_CODEBOOKS), -1, dtype=torch.long)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    h = torch.randn(bsz, d, device=device)
+    audio_w = torch.randn(NUM_CODEBOOKS * AUDIO_VOCAB_SIZE, d, device=device) * 0.1
+    text_w = torch.randn(TEXT_VOCAB_SIZE, d, device=device) * 0.1
+    force = torch.full((bsz, NUM_CODEBOOKS), -1, dtype=torch.long, device=device)
     force[0, 0] = 123
-    allow_eoa = torch.zeros((bsz, NUM_CODEBOOKS), dtype=torch.bool)
+    allow_eoa = torch.zeros((bsz, NUM_CODEBOOKS), dtype=torch.bool, device=device)
     allow_eoa[1, 0] = True
+    params = dict(
+        temperature=torch.tensor([0.8, 0.0, 1.0], device=device),
+        top_k=torch.tensor([32, -1, 64] if filtered else [-1] * bsz, device=device),
+        top_p=torch.tensor([0.9, 1.0, 0.95] if filtered else [1.0] * bsz, device=device),
+        seeds=torch.tensor([7, 8, 9], device=device),
+        step_counters=torch.tensor([0, 1, 2], device=device),
+        use_gumbel=not filtered,
+    )
+    codes = sample_audio_rows(h, audio_w, force_codes=force, allow_eoa=allow_eoa, **params)
+    assert torch.equal(codes, sample_audio_rows(h, audio_w, force_codes=force, allow_eoa=allow_eoa, **params))
+    assert int(codes[0, 0]) == 123
+    assert not bool((codes == AUDIO_PAD_TOKEN_ID).any())
+    assert not bool((codes[~allow_eoa] == AUDIO_EOS_TOKEN_ID).any())
 
-    temp = torch.tensor([0.8, 0.0, 1.0])
-    top_k = torch.tensor([32, -1, 64])
-    top_p = torch.tensor([0.9, 1.0, 0.95])
-    seeds = torch.tensor([7, 8, 9])
-    steps = torch.tensor([0, 1, 2])
-
-    c1 = sample_audio_rows(
-        h,
-        audio_w,
-        force_codes=force,
-        allow_eoa=allow_eoa,
-        temperature=temp,
-        top_k=top_k,
-        top_p=top_p,
-        seeds=seeds,
-        step_counters=steps,
-    )
-    c2 = sample_audio_rows(
-        h,
-        audio_w,
-        force_codes=force,
-        allow_eoa=allow_eoa,
-        temperature=temp,
-        top_k=top_k,
-        top_p=top_p,
-        seeds=seeds,
-        step_counters=steps,
-    )
-    assert torch.equal(c1, c2)
-    assert int(c1[0, 0]) == 123
-    assert not bool((c1 == AUDIO_PAD_TOKEN_ID).any())
-    assert not bool((c1[~allow_eoa] == AUDIO_EOS_TOKEN_ID).any())
-
-    plain_mask = text_mask("PLAIN").unsqueeze(0).expand(bsz, -1)
-    t1 = sample_text_tokens(
-        h, text_w, allowed_mask=plain_mask, temperature=temp, top_k=top_k, top_p=top_p, seeds=seeds, step_counters=steps
-    )
-    t2 = sample_text_tokens(
-        h, text_w, allowed_mask=plain_mask, temperature=temp, top_k=top_k, top_p=top_p, seeds=seeds, step_counters=steps
-    )
-    assert torch.equal(t1, t2)
-    assert all(bool(plain_mask[i, int(t1[i])]) for i in range(bsz))
+    plain_mask = text_mask("PLAIN").to(device).expand(bsz, -1)
+    tokens = sample_text_tokens(h, text_w, allowed_mask=plain_mask, **params)
+    assert torch.equal(tokens, sample_text_tokens(h, text_w, allowed_mask=plain_mask, **params))
+    assert plain_mask.gather(1, tokens[:, None]).all()
 
     capped = softcap_logits(torch.tensor([-1000.0, 0.0, 1000.0]), cap=15.0)
     assert torch.allclose(capped, torch.tensor([-15.0, 0.0, 15.0]), atol=1e-4)
@@ -415,54 +393,9 @@ def test_wave_encoder_and_refcomp_x_asr(tmp_path) -> None:
     assert len(asr_rows.ctx) == 1 and asr_rows.ctx[0].x == 4 and asr_rows.ctx[0].rows == 1
 
 
-def test_nvfp4_quantize_round_trip() -> None:
-    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import dequantize_to_dtype
-
-    from vllm_omni.quantization.flashinfer_moe import quantize_nvfp4
-
-    g = torch.Generator().manual_seed(3)
-    w = torch.randn(2, 64, 64, generator=g) * 0.1
-    packed, bscale, gscale = quantize_nvfp4(w)
-    assert packed.dtype == torch.uint8 and packed.shape == (2, 64, 32)
-    assert bscale.dtype == torch.float8_e4m3fn and bscale.shape == (2, 64, 4)
-    assert gscale.dtype == torch.float32 and gscale.shape == (2,)
-    deq = dequantize_to_dtype(packed, bscale, gscale, torch.float32, swizzle=False)
-    assert float((deq - w).norm() / w.norm()) < 0.12
-
-
-def test_nvfp4_fused_checkpoint_layout() -> None:
-    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import dequantize_to_dtype
-
-    from vllm_omni.model_executor.models.haru.router import BiasedLogitsTopKRouter
-    from vllm_omni.quantization.flashinfer_moe import FlashInferNvfp4Experts
-
-    # The 33rd expert is loaded in a partial final chunk.
-    cfg = Zonos3SmallConfig(num_experts=33, moe_latent_size=64, moe_intermediate_size=64)
-    owner = torch.nn.Module()
-    owner.register_buffer("expert_bias", torch.zeros(cfg.num_experts))
-    router = BiasedLogitsTopKRouter(cfg.num_experts_per_tok, cfg.num_experts, owner)
-    assert not router.supports_monolithic_kernels
-    experts = FlashInferNvfp4Experts(router, cfg.moe_latent_size, cfg.moe_intermediate_size, max_tokens=128)
-    down = torch.arange(33, dtype=torch.float32)[:, None, None].expand(33, 64, 64).contiguous()
-    gate_up = torch.cat((down, -down), dim=1)
-    loaded = set(experts.load_weights([("down_proj", down), ("gate_up_proj", gate_up)]))
-    assert loaded == set(dict(experts.named_parameters()))
-    torch.testing.assert_close(
-        dequantize_to_dtype(experts.w1, experts.w1_scale, experts.w1_global_scale, torch.bfloat16, swizzle=False),
-        gate_up.bfloat16(),
-    )
-    torch.testing.assert_close(
-        dequantize_to_dtype(experts.w2, experts.w2_scale, experts.w2_global_scale, torch.bfloat16, swizzle=False),
-        down.bfloat16(),
-    )
-    assert experts(torch.empty(0, 64), torch.empty(0, 33)).shape == (0, 64)
-    with pytest.raises(ValueError, match="down_proj shape"):
-        list(experts.load_weights([("down_proj", down[:-1])]))
-
-
 @pytest.mark.parametrize("prefix_len", [0, 3, 14])
 def test_continue_prefix_controls(prefix_len: int) -> None:
-    from vllm_omni.model_executor.models.zonos3_small.kernels import (
+    from vllm_omni.model_executor.models.zonos3_small.sampling import (
         build_prefix_force_table,
         compute_audio_step_controls,
     )

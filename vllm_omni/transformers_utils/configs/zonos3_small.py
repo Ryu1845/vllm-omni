@@ -202,13 +202,6 @@ class Zonos3SmallConfig(PretrainedConfig):
     def starts_attnres_block(self, layer_idx: int) -> bool:
         return layer_idx % self.layers_per_block == 0
 
-    def attnres_bank_before_attn(self, layer_idx: int) -> int:
-        b = self.layers_per_block
-        return layer_idx // b if layer_idx % b == 0 else layer_idx // b + 1
-
-    def attnres_bank_before_ffn(self, layer_idx: int) -> int:
-        return layer_idx // self.layers_per_block + 1
-
 
 AutoConfig.register("zonos3_small", Zonos3SmallConfig)
 

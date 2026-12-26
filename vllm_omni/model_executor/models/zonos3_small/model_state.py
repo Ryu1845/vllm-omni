@@ -29,7 +29,6 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     SYSTEM_TOKEN_ID,
     TEXT_PAD_TOKEN_ID,
 )
-from vllm_omni.model_executor.models.zonos3_small.kernels import build_prefix_force_table
 from vllm_omni.model_executor.models.zonos3_small.processing import (
     MASK_NAMES,
     ChatTurn,
@@ -43,6 +42,7 @@ from vllm_omni.model_executor.models.zonos3_small.processing import (
     build_speech_prompt,
     build_translate_prompt,
 )
+from vllm_omni.model_executor.models.zonos3_small.sampling import build_prefix_force_table
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker_v2.warmup import is_warmup_request
