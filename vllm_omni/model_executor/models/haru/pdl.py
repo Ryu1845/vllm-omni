@@ -10,6 +10,7 @@ import torch
 
 
 @lru_cache(maxsize=1)
+@torch.compiler.assume_constant_result
 def is_pdl_supported() -> bool:
     """Return True iff the active CUDA device and Triton build support SM90+ PDL intrinsics."""
     if not torch.cuda.is_available():

@@ -45,8 +45,8 @@ them into 44.1 kHz mono audio.
 
 | Profile | Stage 0 | Stage 1 | File under `vllm_omni/deploy/` |
 | --- | --- | --- | --- |
-| 1x H100 80 GB (NVFP4) | BF16 linear layers and NVFP4 W4A16 CuTe-DSL MoE on GPU 0 | Shares GPU 0 via CUDA MPS | `zonos3_small_1gpu_nvfp4.yaml` |
-| 1x H100 80 GB (INT8) | BF16 linear layers and INT8 W8A16 CuTe-DSL MoE on GPU 0 | Shares GPU 0 via CUDA MPS | `zonos3_small_1gpu.yaml` |
+| 1x H100 80 GB (NVFP4) | BF16 linear layers and FlashInfer cuTile W4A16 MoE on GPU 0 | Shares GPU 0 via CUDA MPS | `zonos3_small_1gpu_nvfp4.yaml` |
+| 1x H100 80 GB (INT8) | BF16 linear layers and vLLM Triton W8A16 MoE on GPU 0 | Shares GPU 0 via CUDA MPS | `zonos3_small_1gpu.yaml` |
 | 2x H100 80 GB (BF16) | BF16 with TP=2 on GPUs 0 and 1 | Shares GPU 1 via CUDA MPS | `zonos3_small.yaml` |
 
 ## Software environment
@@ -77,6 +77,18 @@ earlier checkpoints without a wave encoder use `teacher.safetensors` and
 `codec_encoder.safetensors`.
 
 ### One H100 with NVFP4 expert weights
+
+The source build uses FlashInfer's cuTile backend for both prefill and decode.
+The profile keeps the `nvfp4_per_token` configuration key, but on Hopper only
+the expert weights are quantized. Activations stay in BF16. Use the FlashInfer
+version installed with vLLM and a `tileiras` compiler that supports `sm_90`.
+Use matching CUDA versions for `tileiras`, `nvcc` and NVVM. If the compiler
+is missing, install `cuda-tile[tileiras]` with a CUDA toolkit that supports
+Hopper. Verify the toolchain before loading the checkpoint.
+
+```bash
+python -c 'from flashinfer.cutile import is_cuda_tile_available; assert is_cuda_tile_available()'
+```
 
 ```bash
 vllm serve Zyphra/ZONOS3-Small \
@@ -221,5 +233,5 @@ audio and timing logs with the results.
 | --- | --- |
 | [Streaming speech](../../docs/serving/speech_api.md) | PCM or WAV via the two-stage [async chunk](../../docs/design/feature/async_chunk.md) pipeline and `SharedMemoryConnector` |
 | CUDA graphs | `FULL_AND_PIECEWISE` for Stage 0 and per-batch and frame-count graphs for the Stage 1 ZAC-1 decoder |
-| Quantization | `nvfp4_per_token` (SM90 CuTe-DSL NVFP4 W4A16 MoE) or `int8_per_channel_weight_only` ([INT8 guide](../../docs/user_guide/quantization/int8.md), W8A16 MoE) on one H100, with BF16 CuTe-DSL skinny GEMM |
+| Quantization | `nvfp4_per_token` (FlashInfer cuTile NVFP4 W4A16 MoE on SM90) or `int8_per_channel_weight_only` ([INT8 guide](../../docs/user_guide/quantization/int8.md), W8A16 MoE) on one H100, with BF16 CuTe-DSL skinny GEMM |
 | Tensor parallelism | TP=2 for the BF16 language model on two H100s |

@@ -17,7 +17,6 @@ from __future__ import annotations
 import torch
 
 GROUP_SIZE = 16
-GROUPED_PREFILL_MIN_TOKENS = 72
 E2M1_MAX = 6.0
 E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 ABSOLUTE_MAXIMUM_FLOOR = 1e-12
@@ -56,7 +55,7 @@ def unpack_codes(packed: torch.Tensor) -> torch.Tensor:
     return torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
 
 
-def quantize_nvfp4(weight: torch.Tensor, *, search: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def quantize_nvfp4(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """weight [matrices, rows, columns] -> (packed uint8 [matrices, rows, columns / 2],
     block_scale float8 e4m3 [matrices, rows, columns / 16], global_scale float32 [matrices]).
 
@@ -68,34 +67,30 @@ def quantize_nvfp4(weight: torch.Tensor, *, search: bool = True) -> tuple[torch.
     matrices, rows, columns = weight.shape
     assert columns % GROUP_SIZE == 0, f"{columns} columns are not a multiple of {GROUP_SIZE}"
     blocks = weight.float().view(matrices, rows, columns // GROUP_SIZE, GROUP_SIZE)
-    global_scale = weight.float().abs().amax(dim=(1, 2)).clamp(min=ABSOLUTE_MAXIMUM_FLOOR) / (E4M3_MAX * E2M1_MAX)
     block_absolute_maximum = blocks.abs().amax(dim=-1)
+    amax = block_absolute_maximum.amax(dim=(1, 2)).clamp(min=ABSOLUTE_MAXIMUM_FLOOR)
+    global_scale = amax / (E4M3_MAX * E2M1_MAX)
     base_scale = block_absolute_maximum / E2M1_MAX / global_scale[:, None, None]
-    multipliers = SCALE_SEARCH_MULTIPLIERS if search else SCALE_SEARCH_MULTIPLIERS[:1]
-    best_scale = None
-    best_codes = None
-    best_error = None
-    for multiplier in multipliers:
+
+    def candidate(multiplier: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         candidate_scale = (base_scale * multiplier).clamp(max=E4M3_MAX).to(torch.float8_e4m3fn)
         effective_scale = candidate_scale.float() * global_scale[:, None, None]
         divisor_scale = torch.where(effective_scale > 0, effective_scale, torch.ones_like(effective_scale))
         codes = e2m1_codes(blocks / divisor_scale[..., None])
         restored = e2m1_values(codes) * effective_scale[..., None]
         error = (restored - blocks).square().sum(dim=-1)
-        if best_error is None:
-            best_scale, best_codes, best_error = candidate_scale, codes, error
-        else:
-            is_better = error < best_error
-            if best_scale.dtype == torch.float8_e4m3fn:
-                best_scale = torch.where(
-                    is_better, candidate_scale.view(torch.uint8), best_scale.view(torch.uint8)
-                ).view(torch.float8_e4m3fn)
-            else:
-                best_scale = torch.where(is_better, candidate_scale, best_scale)
-            best_codes = torch.where(is_better[..., None], codes, best_codes)
-            best_error = torch.where(is_better, error, best_error)
+        # Select on bytes because torch.where has limited float8 support.
+        return candidate_scale.view(torch.uint8), codes, error
+
+    best_scale, best_codes, best_error = candidate(SCALE_SEARCH_MULTIPLIERS[0])
+    for multiplier in SCALE_SEARCH_MULTIPLIERS[1:]:
+        scale, codes, error = candidate(multiplier)
+        is_better = error < best_error
+        best_scale = torch.where(is_better, scale, best_scale)
+        best_codes = torch.where(is_better[..., None], codes, best_codes)
+        best_error = torch.where(is_better, error, best_error)
     packed = pack_codes(best_codes.view(matrices, rows, columns))
-    return packed, best_scale, global_scale
+    return packed, best_scale.view(torch.float8_e4m3fn), global_scale
 
 
 def dequantize_nvfp4(

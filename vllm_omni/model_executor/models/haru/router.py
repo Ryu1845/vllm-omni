@@ -171,6 +171,11 @@ class BiasedLogitsTopKRouter(BaseRouter):
         self.__dict__["_mlp_ref"] = mlp
 
     @property
+    def supports_monolithic_kernels(self) -> bool:
+        # Selection uses biased logits but mixture weights use unbiased logits.
+        return False
+
+    @property
     def routing_method_type(self) -> RoutingMethodType:
         return RoutingMethodType.Custom
 

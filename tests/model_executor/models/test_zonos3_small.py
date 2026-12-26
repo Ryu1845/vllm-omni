@@ -407,15 +407,8 @@ def test_wave_encoder_and_refcomp_x_asr(tmp_path) -> None:
     assert len(asr_rows.ctx) == 1 and asr_rows.ctx[0].x == 4 and asr_rows.ctx[0].rows == 1
 
 
-def test_nvfp4_quantize_round_trip_and_repack() -> None:
+def test_nvfp4_quantize_round_trip() -> None:
     from vllm_omni.model_executor.models.zonos3_small.nvfp4 import dequantize_nvfp4, quantize_nvfp4
-    from vllm_omni.model_executor.models.zonos3_small.nvfp4_moe import (
-        TILE_BYTES,
-        UNITS_PER_EXPERT,
-        pack_down_tiles,
-        pack_gate_up_tiles,
-        scale_code_table,
-    )
 
     g = torch.Generator().manual_seed(3)
     w = torch.randn(2, 64, 64, generator=g) * 0.1
@@ -426,13 +419,30 @@ def test_nvfp4_quantize_round_trip_and_repack() -> None:
     deq = dequantize_nvfp4(packed, bscale, gscale, torch.float32)
     assert float((deq - w).norm() / w.norm()) < 0.12
 
-    table = scale_code_table(torch.device("cpu"))
-    w13_p = torch.zeros(1, 5120, 320, dtype=torch.uint8)
-    w13_s = torch.ones(1, 5120, 40, dtype=torch.float32).to(torch.float8_e4m3fn)
-    w2_p = torch.zeros(1, 640, 1280, dtype=torch.uint8)
-    w2_s = torch.ones(1, 640, 160, dtype=torch.float32).to(torch.float8_e4m3fn)
-    assert pack_gate_up_tiles(w13_p, w13_s, table).shape == (1, UNITS_PER_EXPERT, 2, TILE_BYTES)
-    assert pack_down_tiles(w2_p, w2_s, table).shape == (1, UNITS_PER_EXPERT, TILE_BYTES)
+
+def test_nvfp4_fused_checkpoint_layout() -> None:
+    from vllm_omni.model_executor.models.haru.router import BiasedLogitsTopKRouter
+    from vllm_omni.model_executor.models.zonos3_small.nvfp4 import dequantize_nvfp4
+    from vllm_omni.model_executor.models.zonos3_small.nvfp4_moe import FlashInferNvfp4Experts
+
+    # The 33rd expert is loaded in a partial final chunk.
+    cfg = Zonos3SmallConfig(num_experts=33, moe_latent_size=64, moe_intermediate_size=64)
+    owner = torch.nn.Module()
+    owner.register_buffer("expert_bias", torch.zeros(cfg.num_experts))
+    router = BiasedLogitsTopKRouter(cfg.num_experts_per_tok, cfg.num_experts, owner)
+    assert not router.supports_monolithic_kernels
+    experts = FlashInferNvfp4Experts(cfg, router, max_tokens=128)
+    down = torch.arange(33, dtype=torch.float32)[:, None, None].expand(33, 64, 64).contiguous()
+    gate_up = torch.cat((down, -down), dim=1)
+    loaded = set(experts.load_weights([("down_proj", down), ("gate_up_proj", gate_up)]))
+    assert loaded == set(dict(experts.named_parameters()))
+    torch.testing.assert_close(
+        dequantize_nvfp4(experts.w1, experts.w1_scale, experts.w1_global_scale), gate_up.bfloat16()
+    )
+    torch.testing.assert_close(dequantize_nvfp4(experts.w2, experts.w2_scale, experts.w2_global_scale), down.bfloat16())
+    assert experts(torch.empty(0, 64), torch.empty(0, 33)).shape == (0, 64)
+    with pytest.raises(ValueError, match="down_proj shape"):
+        list(experts.load_weights([("down_proj", down[:-1])]))
 
 
 def test_continue_prefix_controls_match_audiospan() -> None:

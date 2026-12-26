@@ -14,7 +14,6 @@ stages:
     devices: "0"
     tensor_parallel_size: 1
     quantization: nvfp4_per_token
-    moe_backend: triton
     max_num_seqs: 64
     gpu_memory_utilization: 0.90
     enforce_eager: false

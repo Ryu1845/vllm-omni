@@ -679,53 +679,6 @@ class Zonos3CodecDecoder(nn.Module):
             hidden, state.head_hist[idx] = _convnext_step(block, hidden, state.head_hist[idx])
         return hidden
 
-    def _append_spectra_and_emit(
-        self,
-        state: Zonos3StreamState,
-        new_specs: list[torch.Tensor] | None,
-        new_frames: int,
-        *,
-        finished: bool,
-    ) -> torch.Tensor:
-        device = self.to_external_kernel.device
-        if new_specs is not None and new_frames > 0:
-            if not state.spectra:
-                state.spectra = new_specs
-            else:
-                state.spectra = [
-                    torch.cat((old, cur), dim=-1) for old, cur in zip(state.spectra, new_specs, strict=True)
-                ]
-            state.pushed_frames += new_frames
-
-        stable_frames = state.pushed_frames if finished else max(0, state.pushed_frames - BOUNDARY_HOLDBACK_FRAMES)
-        target_samples = stable_frames * EXTERNAL_SAMPLES_PER_FRAME
-        if target_samples <= state.emitted_samples or not state.spectra:
-            return torch.zeros((0,), dtype=torch.float32, device=device)
-
-        total_head_frames = state.spectra[0].shape[-1]
-        internal = self.head.synthesize(state.spectra, total_head_frames * ISTFT_HOP_SAMPLES)
-        external = sinc_resample(
-            internal.float(),
-            self.to_external_kernel.float(),
-            INTERNAL_RESAMPLE_RATIO,
-            EXTERNAL_RESAMPLE_RATIO,
-        )[0]
-        if self.headroom_gain != 1.0:
-            external = external * self.headroom_gain
-        offset_samples = (state.spectra_first_head_frame // HEAD_FRAMES_PER_BLOCK) * EXTERNAL_RESAMPLE_RATIO
-        start_idx = state.emitted_samples - offset_samples
-        end_idx = target_samples - offset_samples
-        chunk = external[start_idx:end_idx].contiguous()
-        state.emitted_samples = target_samples
-
-        next_block = state.emitted_samples // EXTERNAL_RESAMPLE_RATIO
-        keep_from_head = max(0, (next_block - TAIL_CONTEXT_BLOCKS) * HEAD_FRAMES_PER_BLOCK)
-        drop = keep_from_head - state.spectra_first_head_frame
-        if drop > 0 and drop < total_head_frames:
-            state.spectra = [s[..., drop:].contiguous() for s in state.spectra]
-            state.spectra_first_head_frame = keep_from_head
-        return chunk
-
     def _append_spectra_only(
         self,
         state: Zonos3StreamState,
@@ -921,8 +874,9 @@ class Zonos3CodecDecoderStage(nn.Module):
 
         for idx, req_info in enumerate(runtime_additional_information):
             codes_obj = req_info.get("codes.audio")
-            if codes_obj is None and isinstance(req_info.get("codes"), dict):
-                codes_obj = req_info["codes"].get("audio")
+            nested_codes = req_info.get("codes")
+            if codes_obj is None and isinstance(nested_codes, dict):
+                codes_obj = nested_codes.get("audio")
             meta_obj = req_info.get("meta")
             raw_finished = req_info.get(
                 "meta.finished", meta_obj.get("finished", True) if isinstance(meta_obj, dict) else True

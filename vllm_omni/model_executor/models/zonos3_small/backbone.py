@@ -14,6 +14,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
@@ -26,6 +27,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedD
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import is_pp_missing_parameter
+from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionType
 
 from vllm_omni.model_executor.models.haru.router import BiasedLogitsTopKRouter
@@ -34,7 +36,6 @@ from vllm_omni.model_executor.models.zonos3_small.attnres import (
     attnres_mix_rms_norm,
     qk_norm_rope,
 )
-from vllm_omni.model_executor.models.zonos3_small.cute_common import is_cutedsl_sm90_available
 from vllm_omni.model_executor.models.zonos3_small.refcomp import rope_table
 from vllm_omni.transformers_utils.configs.zonos3_small import Zonos3SmallConfig
 
@@ -166,10 +167,7 @@ class Zonos3LatentMoE(nn.Module):
     ) -> None:
         super().__init__()
         quant_config = vllm_config.quant_config
-        self.hidden_size = config.hidden_size
         self.latent_size = config.moe_latent_size
-        self.num_experts = config.num_experts
-        self.top_k = config.num_experts_per_tok
         self.rms_norm_eps = config.rms_norm_eps
 
         self.fc1_router_proj = ReplicatedLinear(
@@ -188,97 +186,35 @@ class Zonos3LatentMoE(nn.Module):
         )
         self.register_buffer("expert_bias", torch.zeros(config.num_experts, dtype=torch.float32))
 
-        self.ep_size = get_ep_group().device_group.size()
-        tp_size = get_tensor_model_parallel_world_size()
-        quant_name = getattr(vllm_config.model_config, "quantization", None)
-        self.use_cute_q8 = (
-            tp_size == 1
-            and self.ep_size == 1
-            and quant_name == "int8_per_channel_weight_only"
-            and is_cutedsl_sm90_available()
+        enable_eplb = vllm_config.parallel_config.enable_eplb
+        router = BiasedLogitsTopKRouter(
+            top_k=config.num_experts_per_tok,
+            global_num_experts=config.num_experts,
+            mlp=self,
+            eplb_state=EplbLayerState() if enable_eplb else None,
         )
-        self.use_cute_nvfp4 = (
-            tp_size == 1
-            and self.ep_size == 1
-            and quant_name == "nvfp4_per_token"
-            and config.moe_latent_size == 640
-            and config.moe_intermediate_size == 2560
-            and config.num_experts == 256
-            and config.num_experts_per_tok == 8
-            and is_cutedsl_sm90_available()
-        )
-        if self.use_cute_q8:
-            self.register_buffer(
-                "cute_w13",
-                torch.empty(
-                    config.num_experts, 2 * config.moe_intermediate_size, config.moe_latent_size, dtype=torch.int8
-                ),
-            )
-            self.register_buffer(
-                "cute_s13",
-                torch.empty(config.num_experts, 2 * config.moe_intermediate_size, dtype=torch.float32),
-            )
-            self.register_buffer(
-                "cute_w2",
-                torch.empty(config.num_experts, config.moe_latent_size, config.moe_intermediate_size, dtype=torch.int8),
-            )
-            self.register_buffer(
-                "cute_s2",
-                torch.empty(config.num_experts, config.moe_latent_size, dtype=torch.float32),
-            )
-            self.experts: nn.Module | None = None
-        elif self.use_cute_nvfp4:
-            from vllm_omni.model_executor.models.zonos3_small.nvfp4_moe import (
-                HISTORY_EXPERTS,
-                NEXT_WEIGHT_WORDS,
-                UNIT_BYTES,
-                UNITS_PER_EXPERT,
-            )
+        # vLLM's online nvfp4_per_token backend needs Blackwell. On Hopper
+        # Zonos quantizes only expert weights and keeps activations in BF16.
+        self.experts: nn.Module
+        if vllm_config.model_config.quantization == "nvfp4_per_token" and current_platform.is_device_capability(90):
+            from vllm_omni.model_executor.models.zonos3_small.nvfp4_moe import FlashInferNvfp4Experts
 
-            self.register_buffer(
-                "cute_nvfp4_blob",
-                torch.empty(config.num_experts, UNITS_PER_EXPERT * UNIT_BYTES, dtype=torch.uint8),
-            )
-            self.register_buffer(
-                "cute_nvfp4_gate_up_scale",
-                torch.empty(config.num_experts, dtype=torch.float32),
-            )
-            self.register_buffer(
-                "cute_nvfp4_down_scale",
-                torch.empty(config.num_experts, dtype=torch.float32),
-            )
-            self.register_buffer(
-                "cute_nvfp4_history",
-                torch.cat(
-                    [
-                        torch.full((HISTORY_EXPERTS,), -1, dtype=torch.int32),
-                        torch.zeros(NEXT_WEIGHT_WORDS, dtype=torch.int32),
-                    ]
-                ),
-            )
-            self.experts = None
+            if get_tensor_model_parallel_world_size() != 1 or get_ep_group().world_size != 1 or enable_eplb:
+                raise ValueError("Zonos3 NVFP4 on Hopper requires TP=EP=1 and EPLB disabled.")
+            if vllm_config.model_config.dtype != torch.bfloat16:
+                raise ValueError("Zonos3 NVFP4 on Hopper requires BF16 activations.")
+            self.experts = FlashInferNvfp4Experts(config, router, vllm_config.scheduler_config.max_num_batched_tokens)
         else:
             self.experts = FusedMoEFactory(
                 num_experts=config.num_experts,
                 top_k=config.num_experts_per_tok,
                 hidden_size=config.moe_latent_size,
                 intermediate_size=config.moe_intermediate_size,
-                reduce_results=True,
-                renormalize=True,
+                router=router,
+                router_logits_dtype=torch.float32,
                 quant_config=quant_config,
                 prefix=f"{prefix}.experts",
-                enable_eplb=vllm_config.parallel_config.enable_eplb,
-            )
-            if getattr(self.experts, "is_monolithic", False):
-                raise ValueError(
-                    "Zonos3LatentMoE requires a non-monolithic MoE backend so balancing_biases is honored; "
-                    "set `moe_backend: triton` (BF16) or a non-monolithic quantized backend."
-                )
-            self.experts.router = BiasedLogitsTopKRouter(
-                top_k=config.num_experts_per_tok,
-                global_num_experts=config.num_experts,
-                mlp=self,
-                eplb_state=getattr(self.experts.router, "eplb_state", None),
+                enable_eplb=enable_eplb,
             )
 
     def forward(self, hidden_states: torch.Tensor, rstd: torch.Tensor | None = None) -> torch.Tensor:
@@ -287,36 +223,8 @@ class Zonos3LatentMoE(nn.Module):
         if rstd is None:
             rstd = torch.rsqrt(hidden_states.float().pow(2).mean(dim=-1) + self.rms_norm_eps)
         router_logits = router_raw * rstd[: hidden_states.shape[0], None]
-        if self.use_cute_q8:
-            from vllm_omni.model_executor.models.zonos3_small.cute_experts import cute_moe_forward
-
-            routed = cute_moe_forward(
-                raw,
-                router_logits,
-                self.expert_bias,
-                self.cute_w13,
-                self.cute_s13,
-                self.cute_w2,
-                self.cute_s2,
-                self.top_k,
-            )
-        elif self.use_cute_nvfp4:
-            from vllm_omni.model_executor.models.zonos3_small.nvfp4_moe import cute_nvfp4_moe_forward
-
-            routed = cute_nvfp4_moe_forward(
-                raw,
-                router_logits,
-                self.expert_bias,
-                self.cute_nvfp4_blob,
-                self.cute_nvfp4_gate_up_scale,
-                self.cute_nvfp4_down_scale,
-                self.cute_nvfp4_history,
-                self.top_k,
-            )
-        else:
-            assert self.experts is not None
-            latent = raw[:, : self.latent_size].contiguous()
-            routed = self.experts(hidden_states=latent, router_logits=router_logits)
+        latent = raw[:, : self.latent_size].contiguous()
+        routed = self.experts(hidden_states=latent, router_logits=router_logits)
         out, _ = self.fc2_latent_proj(routed)
         return out
 
@@ -488,15 +396,21 @@ class Zonos3Backbone(nn.Module):
         tp_rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
 
-        qkv_mapping = {
+        stacked_mapping = {
             ".self_attn.q_proj.": (".self_attn.qkvg_proj.", 0),
             ".self_attn.k_proj.": (".self_attn.qkvg_proj.", 1),
             ".self_attn.v_proj.": (".self_attn.qkvg_proj.", 2),
             ".self_attn.g_proj.": (".self_attn.qkvg_proj.", 3),
-        }
-        dense_mlp_mapping = {
+            ".linear_attn.in_proj_z.": (".linear_attn.in_proj_qkvz.", 3),
+            ".linear_attn.in_proj_b.": (".linear_attn.in_proj_ba.", 0),
+            ".linear_attn.in_proj_a.": (".linear_attn.in_proj_ba.", 1),
             ".mlp.gate_proj.": (".mlp.gate_up_proj.", 0),
             ".mlp.up_proj.": (".mlp.gate_up_proj.", 1),
+        }
+        router_parts = {
+            "fc1_latent_proj.weight": "fc1",
+            "gate.weight": "gate",
+            "gate.norm.weight": "norm",
         }
         pending_fc1_router: dict[str, dict[str, torch.Tensor]] = {}
 
@@ -525,19 +439,10 @@ class Zonos3Backbone(nn.Module):
                     loaded.add(buf_name)
                 continue
 
-            if name.endswith(".mlp.fc1_latent_proj.weight"):
-                layer_prefix = name.removesuffix(".mlp.fc1_latent_proj.weight")
-                pending_fc1_router.setdefault(layer_prefix, {})["fc1"] = loaded_weight.clone()
-                _maybe_flush_fc1_router(layer_prefix)
-                continue
-            if name.endswith(".mlp.gate.weight"):
-                layer_prefix = name.removesuffix(".mlp.gate.weight")
-                pending_fc1_router.setdefault(layer_prefix, {})["gate"] = loaded_weight.clone()
-                _maybe_flush_fc1_router(layer_prefix)
-                continue
-            if name.endswith(".mlp.gate.norm.weight"):
-                layer_prefix = name.removesuffix(".mlp.gate.norm.weight")
-                pending_fc1_router.setdefault(layer_prefix, {})["norm"] = loaded_weight.clone()
+            layer_prefix, _, key = name.partition(".mlp.")
+            if key in router_parts:
+                part = router_parts[key]
+                pending_fc1_router.setdefault(layer_prefix, {})[part] = loaded_weight.clone()
                 _maybe_flush_fc1_router(layer_prefix)
                 continue
 
@@ -549,134 +454,17 @@ class Zonos3Backbone(nn.Module):
                     loaded.add(name)
                 continue
 
-            if name.endswith(".mlp.experts.gate_up_proj"):
-                cute_nvfp4_blob_name = name.replace(".mlp.experts.gate_up_proj", ".mlp.cute_nvfp4_blob")
-                if cute_nvfp4_blob_name in buffers_dict:
-                    from vllm_omni.model_executor.models.zonos3_small.nvfp4 import quantize_nvfp4
-                    from vllm_omni.model_executor.models.zonos3_small.nvfp4_moe import (
-                        TILE_BYTES,
-                        UNITS_PER_EXPERT,
-                        WEIGHT_EXPONENT_SHIFT,
-                        nvfp4_moe_workspace,
-                        pack_gate_up_tiles,
-                        scale_code_table,
-                    )
-                    from vllm_omni.model_executor.models.zonos3_small.nvfp4_moe_prefill import (
-                        nvfp4_moe_prefill_workspace,
-                    )
-
-                    blob_buf = buffers_dict[cute_nvfp4_blob_name]
-                    scale_buf_name = name.replace(".mlp.experts.gate_up_proj", ".mlp.cute_nvfp4_gate_up_scale")
-                    hist_buf_name = name.replace(".mlp.experts.gate_up_proj", ".mlp.cute_nvfp4_history")
-                    dev = blob_buf.device
-                    table = scale_code_table(dev)
-                    gate_up_bytes = UNITS_PER_EXPERT * 2 * TILE_BYTES
-                    mult = float(2**WEIGHT_EXPONENT_SHIFT)
-                    n_exp = loaded_weight.shape[0]
-                    for first in range(0, n_exp, 32):
-                        last = min(n_exp, first + 32)
-                        packed, bscale, gscale = quantize_nvfp4(loaded_weight[first:last].to(dev))
-                        tiles = pack_gate_up_tiles(packed, bscale, table, interleaved_up_gate=False)
-                        blob_buf[first:last, :gate_up_bytes].copy_(tiles.reshape(last - first, gate_up_bytes))
-                        buffers_dict[scale_buf_name][first:last].copy_(gscale * mult)
-                    nvfp4_moe_workspace(dev)
-                    nvfp4_moe_prefill_workspace(dev)
-                    loaded.add(cute_nvfp4_blob_name)
-                    loaded.add(scale_buf_name)
-                    loaded.add(hist_buf_name)
-                    continue
-                cute_w_name = name.replace(".mlp.experts.gate_up_proj", ".mlp.cute_w13")
-                if cute_w_name in buffers_dict:
-                    cute_s_name = name.replace(".mlp.experts.gate_up_proj", ".mlp.cute_s13")
-                    dst_w = buffers_dict[cute_w_name]
-                    w_gpu = loaded_weight.to(device=dst_w.device)
-                    half = w_gpu.shape[1] // 2
-                    gate = w_gpu[:, :half, :]
-                    up = w_gpu[:, half:, :]
-                    interleaved = torch.stack((up, gate), dim=2).reshape(w_gpu.shape[0], 2 * half, w_gpu.shape[2])
-                    w_f32 = interleaved.float()
-                    scale = (w_f32.abs().amax(dim=-1) / 127.0).clamp(min=1e-12)
-                    q_w = (w_f32 / scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
-                    dst_w.copy_(q_w)
-                    buffers_dict[cute_s_name].copy_(scale)
-                    del w_gpu, interleaved, w_f32, scale, q_w
-                    loaded.add(cute_w_name)
-                    loaded.add(cute_s_name)
-                    continue
-                param_name = name.replace(".mlp.experts.gate_up_proj", ".mlp.experts.routed_experts.w13_weight")
-                if param_name not in params_dict:
-                    param_name = name.replace(".mlp.experts.gate_up_proj", ".mlp.experts.w13_weight")
-                if param_name not in params_dict:
-                    raise KeyError(f"Missing MoE w13_weight parameter for checkpoint tensor {raw_name!r}")
-                param = params_dict[param_name]
-                half = loaded_weight.shape[1] // 2
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                for expert_id in range(loaded_weight.shape[0]):
-                    weight_loader(
-                        param, loaded_weight[expert_id, :half, :], param_name, shard_id="w1", expert_id=expert_id
-                    )
-                    weight_loader(
-                        param, loaded_weight[expert_id, half:, :], param_name, shard_id="w3", expert_id=expert_id
-                    )
-                loaded.add(param_name)
-                continue
-
-            if name.endswith(".mlp.experts.down_proj"):
-                cute_nvfp4_blob_name = name.replace(".mlp.experts.down_proj", ".mlp.cute_nvfp4_blob")
-                if cute_nvfp4_blob_name in buffers_dict:
-                    from vllm_omni.model_executor.models.zonos3_small.nvfp4 import quantize_nvfp4
-                    from vllm_omni.model_executor.models.zonos3_small.nvfp4_moe import (
-                        TILE_BYTES,
-                        UNITS_PER_EXPERT,
-                        WEIGHT_EXPONENT_SHIFT,
-                        pack_down_tiles,
-                        scale_code_table,
-                    )
-
-                    blob_buf = buffers_dict[cute_nvfp4_blob_name]
-                    scale_buf_name = name.replace(".mlp.experts.down_proj", ".mlp.cute_nvfp4_down_scale")
-                    dev = blob_buf.device
-                    table = scale_code_table(dev)
-                    gate_up_bytes = UNITS_PER_EXPERT * 2 * TILE_BYTES
-                    down_bytes = UNITS_PER_EXPERT * TILE_BYTES
-                    mult = float(2**WEIGHT_EXPONENT_SHIFT)
-                    n_exp = loaded_weight.shape[0]
-                    for first in range(0, n_exp, 32):
-                        last = min(n_exp, first + 32)
-                        packed, bscale, gscale = quantize_nvfp4(loaded_weight[first:last].to(dev))
-                        tiles = pack_down_tiles(packed, bscale, table)
-                        blob_buf[first:last, gate_up_bytes:].copy_(tiles.reshape(last - first, down_bytes))
-                        buffers_dict[scale_buf_name][first:last].copy_(gscale * mult)
-                    loaded.add(cute_nvfp4_blob_name)
-                    loaded.add(scale_buf_name)
-                    continue
-                cute_w_name = name.replace(".mlp.experts.down_proj", ".mlp.cute_w2")
-                if cute_w_name in buffers_dict:
-                    cute_s_name = name.replace(".mlp.experts.down_proj", ".mlp.cute_s2")
-                    dst_w = buffers_dict[cute_w_name]
-                    w_f32 = loaded_weight.to(device=dst_w.device, dtype=torch.float32)
-                    scale = (w_f32.abs().amax(dim=-1) / 127.0).clamp(min=1e-12)
-                    q_w = (w_f32 / scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
-                    dst_w.copy_(q_w)
-                    buffers_dict[cute_s_name].copy_(scale)
-                    del w_f32, scale, q_w
-                    loaded.add(cute_w_name)
-                    loaded.add(cute_s_name)
-                    continue
-                param_name = name.replace(".mlp.experts.down_proj", ".mlp.experts.routed_experts.w2_weight")
-                if param_name not in params_dict:
-                    param_name = name.replace(".mlp.experts.down_proj", ".mlp.experts.w2_weight")
-                if param_name not in params_dict:
-                    raise KeyError(f"Missing MoE w2_weight parameter for checkpoint tensor {raw_name!r}")
-                param = params_dict[param_name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                for expert_id in range(loaded_weight.shape[0]):
-                    weight_loader(param, loaded_weight[expert_id], param_name, shard_id="w2", expert_id=expert_id)
-                loaded.add(param_name)
+            if name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
+                prefix, projection = name.rsplit(".", 1)
+                experts = self.get_submodule(prefix)
+                param_names = set(experts.load_weights([(projection, loaded_weight)]))
+                if not param_names:
+                    raise KeyError(f"Missing MoE parameters for checkpoint tensor {raw_name!r}")
+                loaded.update(f"{prefix}.{key}" for key in param_names)
                 continue
 
             handled = False
-            for src_key, (dst_key, shard_id) in qkv_mapping.items():
+            for src_key, (dst_key, shard_id) in stacked_mapping.items():
                 if src_key in name:
                     param_name = name.replace(src_key, dst_key)
                     if param_name in params_dict:
@@ -701,40 +489,6 @@ class Zonos3Backbone(nn.Module):
                     wl(param, v_w, 2)
                     loaded.add(param_name)
                 continue
-            if ".linear_attn.in_proj_z." in name:
-                param_name = name.replace(".linear_attn.in_proj_z.", ".linear_attn.in_proj_qkvz.")
-                if param_name in params_dict:
-                    param = params_dict[param_name]
-                    getattr(param, "weight_loader", default_weight_loader)(param, loaded_weight, 3)
-                    loaded.add(param_name)
-                continue
-            if ".linear_attn.in_proj_b." in name:
-                param_name = name.replace(".linear_attn.in_proj_b.", ".linear_attn.in_proj_ba.")
-                if param_name in params_dict:
-                    param = params_dict[param_name]
-                    getattr(param, "weight_loader", default_weight_loader)(param, loaded_weight, 0)
-                    loaded.add(param_name)
-                continue
-            if ".linear_attn.in_proj_a." in name:
-                param_name = name.replace(".linear_attn.in_proj_a.", ".linear_attn.in_proj_ba.")
-                if param_name in params_dict:
-                    param = params_dict[param_name]
-                    getattr(param, "weight_loader", default_weight_loader)(param, loaded_weight, 1)
-                    loaded.add(param_name)
-                continue
-
-            for src_key, (dst_key, shard_id) in dense_mlp_mapping.items():
-                if src_key in name:
-                    param_name = name.replace(src_key, dst_key)
-                    if param_name in params_dict:
-                        param = params_dict[param_name]
-                        getattr(param, "weight_loader", default_weight_loader)(param, loaded_weight, shard_id)
-                        loaded.add(param_name)
-                    handled = True
-                    break
-            if handled:
-                continue
-
             if is_pp_missing_parameter(name, self):
                 continue
             if name in params_dict:

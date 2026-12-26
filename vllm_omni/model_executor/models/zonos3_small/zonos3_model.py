@@ -346,67 +346,6 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
         )
         return cb, cur_end, force_codes, allow_eoa
 
-    def _run_audio_only_gumbel_step(self, buf: Zonos3Buffers, sample_h: torch.Tensor, n_sample: int) -> None:
-        """Static-shape audio-only Gumbel-max sampling + GPU AudioSpan update (CUDA-graph safe)."""
-        s_slots = buf.sample_slots[:n_sample]
-        temp = buf.slot_temperature[s_slots]
-        top_k = buf.slot_top_k[s_slots]
-        top_p = buf.slot_top_p[s_slots]
-        seeds = buf.slot_seed[s_slots]
-        steps = buf.slot_step[s_slots]
-
-        valid = buf.sample_valid[:n_sample]
-        already_fin = buf.slot_finished[s_slots]
-        active = valid & (~already_fin)
-        next_step = steps + active.to(torch.long)
-
-        cb, cur_end, force_codes, allow_eoa = self._compute_audio_step_controls(buf, s_slots, steps)
-
-        audio_codes = sample_audio_rows(
-            sample_h,
-            self.lm_head.weight,
-            force_codes=force_codes,
-            allow_eoa=allow_eoa,
-            temperature=temp,
-            top_k=top_k,
-            top_p=top_p,
-            seeds=seeds,
-            step_counters=steps,
-            softcap=self.config.final_logit_softcapping,
-            use_gumbel=True,
-        )
-        buf.sampled_audio[:n_sample].copy_(audio_codes)
-
-        is_eoa = audio_codes == AUDIO_EOS_TOKEN_ID
-        any_eoa = is_eoa.any(dim=-1)
-        c_max = torch.where(is_eoa, cb, -1).max(dim=-1).values
-        new_end = (steps - c_max).clamp(min=0)
-        upd_end = torch.where(active & (cur_end < 0) & any_eoa, new_end, cur_end)
-        buf.slot_span_end[s_slots] = upd_end
-
-        write_row = steps % NUM_CODEBOOKS
-        cur_ring = buf.slot_shear_ring[s_slots, write_row]
-        buf.slot_shear_ring[s_slots, write_row] = torch.where(active[:, None], audio_codes.to(torch.int16), cur_ring)
-        frame_idx = steps - (NUM_CODEBOOKS - 1)
-        emit_frame = active & (frame_idx >= 0) & ((upd_end < 0) | (frame_idx < upd_end))
-        ring_rows = (frame_idx[:, None] + cb) % NUM_CODEBOOKS
-        unsheared = buf.slot_shear_ring[s_slots[:, None], ring_rows, cb]
-        sentinel = torch.full_like(unsheared, -1)
-        buf.emitted_audio_frame[:n_sample].copy_(torch.where(emit_frame[:, None], unsheared, sentinel))
-
-        audio_done = (upd_end >= 0) & (next_step > upd_end + (NUM_CODEBOOKS - 1))
-        new_fin = already_fin | (active & audio_done)
-        buf.slot_finished[s_slots] = new_fin
-        buf.sampled_finished[:n_sample].copy_(new_fin)
-
-        next_audio_row = torch.full(
-            (n_sample, FRAME_WIDTH), TEXT_PAD_TOKEN_ID, dtype=torch.long, device=sample_h.device
-        )
-        next_audio_row[:, :NUM_CODEBOOKS] = audio_codes
-        existing = buf.slot_rows[s_slots]
-        buf.slot_rows[s_slots] = torch.where(active[:, None], next_audio_row, existing)
-        buf.slot_step[s_slots] = next_step
-
     @torch.no_grad()
     def sample_step_on_gpu(
         self,
@@ -436,11 +375,11 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
                 saved_valid = buf.sample_valid[:n_sample].clone()
                 buf.sample_slots[:n_sample].fill_(buf.dummy_slot)
                 buf.sample_valid[:n_sample].zero_()
-                self._run_audio_only_gumbel_step(buf, static_h, n_sample)
+                self._sample_step(buf, static_h, has_audio=True, has_text=False, use_gumbel=True)
                 torch.accelerator.synchronize()
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=self._sample_graph_pool):
-                    self._run_audio_only_gumbel_step(buf, static_h, n_sample)
+                    self._sample_step(buf, static_h, has_audio=True, has_text=False, use_gumbel=True)
                 buf.sample_slots[:n_sample].copy_(saved_slots)
                 buf.sample_valid[:n_sample].copy_(saved_valid)
                 entry = (g, static_h)
@@ -450,6 +389,19 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
             g.replay()
             return
 
+        self._sample_step(buf, sample_h, has_audio=has_audio, has_text=has_text, use_gumbel=use_gumbel)
+
+    def _sample_step(
+        self,
+        buf: Zonos3Buffers,
+        sample_h: torch.Tensor,
+        *,
+        has_audio: bool,
+        has_text: bool,
+        use_gumbel: bool,
+    ) -> None:
+        """Sample and advance the same request buffers in eager execution and CUDA graph replay."""
+        n_sample = sample_h.shape[0]
         s_slots = buf.sample_slots[:n_sample]
 
         temp = buf.slot_temperature[s_slots]
@@ -464,7 +416,9 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
         active = valid & (~already_fin)
         next_step = steps + active.to(torch.long)
 
+        next_row = torch.full((n_sample, FRAME_WIDTH), TEXT_PAD_TOKEN_ID, dtype=torch.long, device=sample_h.device)
         if has_audio:
+            active_audio = active & is_audio if has_text else active
             cb, cur_end, force_codes, allow_eoa = self._compute_audio_step_controls(buf, s_slots, steps)
 
             audio_codes = sample_audio_rows(
@@ -486,7 +440,7 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
             any_eoa = is_eoa.any(dim=-1)
             c_max = torch.where(is_eoa, cb, -1).max(dim=-1).values
             new_end = (steps - c_max).clamp(min=0)
-            upd_end = torch.where(active & is_audio & (cur_end < 0) & any_eoa, new_end, cur_end)
+            upd_end = torch.where(active_audio & (cur_end < 0) & any_eoa, new_end, cur_end)
             buf.slot_span_end[s_slots] = upd_end
 
             write_row = steps % NUM_CODEBOOKS
@@ -495,16 +449,16 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
                 active[:, None], audio_codes.to(torch.int16), cur_ring
             )
             frame_idx = steps - (NUM_CODEBOOKS - 1)
-            emit_frame = active & is_audio & (frame_idx >= 0) & ((upd_end < 0) | (frame_idx < upd_end))
+            emit_frame = active_audio & (frame_idx >= 0) & ((upd_end < 0) | (frame_idx < upd_end))
             ring_rows = (frame_idx[:, None] + cb) % NUM_CODEBOOKS
             unsheared = buf.slot_shear_ring[s_slots[:, None], ring_rows, cb]
             sentinel = torch.full_like(unsheared, -1)
             buf.emitted_audio_frame[:n_sample].copy_(torch.where(emit_frame[:, None], unsheared, sentinel))
             audio_done = (upd_end >= 0) & (next_step > upd_end + (NUM_CODEBOOKS - 1))
+            next_row[:, :NUM_CODEBOOKS] = audio_codes
         else:
-            audio_codes = buf.sampled_audio[:n_sample]
             buf.emitted_audio_frame[:n_sample].fill_(-1)
-            audio_done = torch.zeros((n_sample,), dtype=torch.bool, device=hidden.device)
+            audio_done = torch.zeros((n_sample,), dtype=torch.bool, device=sample_h.device)
 
         if has_text:
             allowed_text = buf.text_masks[buf.sample_text_mask_id[:n_sample]]
@@ -522,22 +476,19 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
             )
             buf.sampled_text[:n_sample].copy_(text_toks)
             text_done = (text_toks == buf.slot_stop_token[s_slots]) | (next_step >= buf.slot_max_steps[s_slots])
+            next_text_row = torch.full(
+                (n_sample, FRAME_WIDTH), AUDIO_PAD_TOKEN_ID, dtype=torch.long, device=sample_h.device
+            )
+            next_text_row[:, NUM_CODEBOOKS] = text_toks
+            next_row = torch.where(is_audio[:, None], next_row, next_text_row)
+            step_done = torch.where(is_audio, audio_done, text_done)
         else:
-            text_toks = buf.sampled_text[:n_sample]
-            text_done = torch.zeros((n_sample,), dtype=torch.bool, device=hidden.device)
+            step_done = audio_done
 
-        step_done = torch.where(is_audio, audio_done, text_done)
         new_fin = already_fin | (active & step_done)
         buf.slot_finished[s_slots] = new_fin
         buf.sampled_finished[:n_sample].copy_(new_fin)
 
-        next_audio_row = torch.full((n_sample, FRAME_WIDTH), TEXT_PAD_TOKEN_ID, dtype=torch.long, device=hidden.device)
-        if has_audio:
-            next_audio_row[:, :NUM_CODEBOOKS] = audio_codes
-        next_text_row = torch.full((n_sample, FRAME_WIDTH), AUDIO_PAD_TOKEN_ID, dtype=torch.long, device=hidden.device)
-        if has_text:
-            next_text_row[:, NUM_CODEBOOKS] = text_toks
-        next_row = torch.where(is_audio[:, None], next_audio_row, next_text_row)
         existing = buf.slot_rows[s_slots]
         buf.slot_rows[s_slots] = torch.where(active[:, None], next_row, existing)
         buf.slot_step[s_slots] = next_step
@@ -639,32 +590,30 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded: set[str] = set()
-        backbone_weights: list[tuple[str, torch.Tensor]] = []
+        heads = {
+            "model.embeddings.embed_audio_tokens.weight": "embed_audio_tokens.weight",
+            "model.embeddings.embed_tokens.weight": "embed_tokens.weight",
+            "lm_head.weight": "lm_head.weight",
+            "text_lm_head.weight": "text_lm_head.weight",
+        }
         refcomp_params = dict(self.refcomp.named_parameters())
 
-        for name, tensor in weights:
-            if name == "model.embeddings.embed_audio_tokens.weight":
-                default_weight_loader(self.embed_audio_tokens.weight, tensor)
-                loaded.add("embed_audio_tokens.weight")
-            elif name == "model.embeddings.embed_tokens.weight":
-                default_weight_loader(self.embed_tokens.weight, tensor)
-                loaded.add("embed_tokens.weight")
-            elif name == "lm_head.weight":
-                default_weight_loader(self.lm_head.weight, tensor)
-                loaded.add("lm_head.weight")
-            elif name == "text_lm_head.weight":
-                default_weight_loader(self.text_lm_head.weight, tensor)
-                loaded.add("text_lm_head.weight")
-            elif name.startswith("model.refcomp_"):
-                sub_name = name.removeprefix("model.")
-                if sub_name in refcomp_params:
-                    default_weight_loader(refcomp_params[sub_name], tensor)
-                    loaded.add(f"refcomp.{sub_name}")
-            else:
-                backbone_weights.append((name, tensor))
+        def backbone_weights() -> Iterable[tuple[str, torch.Tensor]]:
+            # Let MoE loaders quantize and release each layer as the checkpoint streams in.
+            for name, tensor in weights:
+                if name in heads:
+                    param_name = heads[name]
+                    default_weight_loader(self.get_parameter(param_name), tensor)
+                    loaded.add(param_name)
+                elif name.startswith("model.refcomp_"):
+                    sub_name = name.removeprefix("model.")
+                    if sub_name in refcomp_params:
+                        default_weight_loader(refcomp_params[sub_name], tensor)
+                        loaded.add(f"refcomp.{sub_name}")
+                else:
+                    yield name, tensor
 
-        for k in self.model.load_backbone_weights(backbone_weights):
-            loaded.add(f"model.{k}")
+        loaded.update(f"model.{key}" for key in self.model.load_backbone_weights(backbone_weights()))
 
         self.attach_wave_encoder()
         self.attach_codec_components()
