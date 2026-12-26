@@ -82,7 +82,7 @@ The commands below allow extra time for individual stages and overall startup.
 vllm serve Zyphra/ZONOS3-Small \
   --omni \
   --host 0.0.0.0 \
-  --stage-init-timeout 1200 \
+  --stage-init-timeout 1200 --init-timeout 1800 \
   --deploy-config vllm_omni/deploy/zonos3_small_1gpu.yaml \
   --port 8000
 ```

@@ -255,6 +255,25 @@ def test_audio_frame_snapshot_preserves_request_rows(width, dtype, partitioned) 
     torch.testing.assert_close(rows, [expected[:1], expected[:0], expected[2:]])
 
 
+@pytest.mark.parametrize(("top_k", "top_p"), [(1, 1.0), (-1, 0.01)])
+def test_sampling_filters_keep_only_unique_maximum(top_k: int, top_p: float) -> None:
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    size = 16
+    states = torch.eye(size, device=device)
+    tokens = sample_text_tokens(
+        states,
+        states,
+        allowed_mask=torch.ones_like(states, dtype=torch.bool),
+        temperature=torch.ones(size, device=device),
+        top_k=torch.full((size,), top_k, device=device),
+        top_p=torch.full((size,), top_p, device=device),
+        seeds=torch.arange(size, device=device),
+        step_counters=torch.zeros(size, dtype=torch.long, device=device),
+        num_filtered=size,
+    )
+    torch.testing.assert_close(tokens, torch.arange(size, device=device))
+
+
 def test_seeded_sampling_preserves_masks_and_draws_across_mixed_batches() -> None:
     torch.manual_seed(42)
     bsz, d = 3, 32
