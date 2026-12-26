@@ -46,8 +46,6 @@ def _sample_from_logits(
     num_filtered: int,
     num_codebooks: int = 1,
 ) -> torch.Tensor:
-    # Keep the RNG for each request independent of its batch neighbours.
-    # Only mixed CUDA batches need both draws. The host count avoids a GPU sync.
     unfiltered = None
     if logits.is_cuda and num_filtered < seeds.shape[0]:
         from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample

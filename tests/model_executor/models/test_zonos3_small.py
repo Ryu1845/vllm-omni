@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+from vllm_omni.config.pipeline_registry import resolve_pipeline_config
 from vllm_omni.lora.capability import audit_merged_lora_registries
 from vllm_omni.model_executor.models.registry import _OMNI_MODELS
 from vllm_omni.model_executor.models.zonos3_small.constants import (
@@ -84,8 +84,8 @@ def test_config_and_registries() -> None:
 
     assert "Zonos3SmallForConditionalGeneration" in _OMNI_MODELS
     assert "Zonos3CodecDecoderStage" in _OMNI_MODELS
-    assert "zonos3_small" in OMNI_PIPELINES
-    pipeline = OMNI_PIPELINES["zonos3_small"]
+    pipeline = resolve_pipeline_config(cfg.model_type, cfg)
+    assert pipeline is not None
     assert len(pipeline.stages) == 2
     assert pipeline.stages[0].final_output_type == "text"
     assert pipeline.stages[1].final_output_type == "audio"
@@ -239,7 +239,23 @@ def test_qk_norm_rope_parity() -> None:
     assert torch.allclose(got_k, ref_k, atol=1e-5, rtol=1e-5)
 
 
-def test_sampling_masking_and_determinism() -> None:
+@pytest.mark.parametrize("width,dtype", [(10, torch.int16), (11, torch.long)])
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_audio_frame_snapshot_preserves_request_rows(width, dtype, partitioned) -> None:
+    from vllm_omni.model_executor.output_snapshot import FrameRowsSnapshot
+
+    frames = torch.arange(3 * width, dtype=dtype).view(3, width)
+    snapshot = FrameRowsSnapshot(frames, [True, False, True], partitioned=partitioned)
+    copy = Mock(side_effect=torch.clone)
+    host = snapshot.copy_to_cpu(copy)
+    copy.assert_called_once_with(frames)
+    rows = [item["codes.audio"] for item in host.inter_stage] if partitioned else host["codes"]["audio"]
+    expected = frames.clone()
+    frames.zero_()
+    torch.testing.assert_close(rows, [expected[:1], expected[:0], expected[2:]])
+
+
+def test_seeded_sampling_preserves_masks_and_draws_across_mixed_batches() -> None:
     torch.manual_seed(42)
     bsz, d = 3, 32
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -269,7 +285,6 @@ def test_sampling_masking_and_determinism() -> None:
         assert plain_mask.gather(1, tokens[:, None]).all()
         return torch.cat((codes, tokens[:, None]), dim=1)
 
-    # Moving a request into a mixed batch must preserve its seeded draws.
     unfiltered = draw([-1] * bsz, [1.0] * bsz, 0)
     filtered = draw([32, 16, -1], [1.0, 0.9, 0.95], bsz)
     mixed = draw([32, -1, -1], [1.0] * bsz, 1)
