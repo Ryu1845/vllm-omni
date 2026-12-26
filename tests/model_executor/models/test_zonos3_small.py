@@ -46,7 +46,6 @@ from vllm_omni.model_executor.models.zonos3_small.processing import (
 from vllm_omni.model_executor.models.zonos3_small.reference_encoder import (
     RefcompDequantizer,
     RefcompModule,
-    apply_interleaved_rope,
     frame_index_mixed,
     group_frames,
     rope_table,
@@ -229,15 +228,18 @@ def test_qk_norm_rope_parity() -> None:
     cache = rope_table(d, 64, 10000.0)
 
     got_q, got_k = qk_norm_rope(q, k, temp, cache, positions, eps=1e-5)
-    cs = cache[positions].unsqueeze(1)
-    ref_q = apply_interleaved_rope(F.rms_norm(q, (d,), eps=1e-5) * temp.abs().view(1, hq, 1), cs[..., 0], cs[..., 1])
-    ref_k = apply_interleaved_rope(F.rms_norm(k, (d,), eps=1e-5), cs[..., 0], cs[..., 1])
+
+    def rotate(x):
+        pairs = torch.view_as_complex(x.unflatten(-1, (-1, 2)))
+        return torch.view_as_real(pairs * torch.view_as_complex(cache[positions])[:, None]).flatten(-2)
+
+    ref_q = rotate(F.rms_norm(q, (d,), eps=1e-5) * temp.abs().view(1, hq, 1))
+    ref_k = rotate(F.rms_norm(k, (d,), eps=1e-5))
     assert torch.allclose(got_q, ref_q, atol=1e-5, rtol=1e-5)
     assert torch.allclose(got_k, ref_k, atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("filtered", [False, True])
-def test_sampling_masking_and_determinism(filtered: bool) -> None:
+def test_sampling_masking_and_determinism() -> None:
     torch.manual_seed(42)
     bsz, d = 3, 32
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -248,24 +250,34 @@ def test_sampling_masking_and_determinism(filtered: bool) -> None:
     force[0, 0] = 123
     allow_eoa = torch.zeros((bsz, NUM_CODEBOOKS), dtype=torch.bool, device=device)
     allow_eoa[1, 0] = True
-    params = dict(
-        temperature=torch.tensor([0.8, 0.0, 1.0], device=device),
-        top_k=torch.tensor([32, -1, 64] if filtered else [-1] * bsz, device=device),
-        top_p=torch.tensor([0.9, 1.0, 0.95] if filtered else [1.0] * bsz, device=device),
-        seeds=torch.tensor([7, 8, 9], device=device),
-        step_counters=torch.tensor([0, 1, 2], device=device),
-        use_gumbel=not filtered,
-    )
-    codes = sample_audio_rows(h, audio_w, force_codes=force, allow_eoa=allow_eoa, **params)
-    assert torch.equal(codes, sample_audio_rows(h, audio_w, force_codes=force, allow_eoa=allow_eoa, **params))
-    assert int(codes[0, 0]) == 123
-    assert not bool((codes == AUDIO_PAD_TOKEN_ID).any())
-    assert not bool((codes[~allow_eoa] == AUDIO_EOS_TOKEN_ID).any())
-
     plain_mask = text_mask("PLAIN").to(device).expand(bsz, -1)
-    tokens = sample_text_tokens(h, text_w, allowed_mask=plain_mask, **params)
-    assert torch.equal(tokens, sample_text_tokens(h, text_w, allowed_mask=plain_mask, **params))
-    assert plain_mask.gather(1, tokens[:, None]).all()
+
+    def draw(top_k, top_p, num_filtered):
+        params = dict(
+            temperature=torch.tensor([0.8, 0.0, 1.0], device=device),
+            top_k=torch.tensor(top_k, device=device),
+            top_p=torch.tensor(top_p, device=device),
+            seeds=torch.tensor([7, 8, 9], device=device),
+            step_counters=torch.tensor([0, 1, 2], device=device),
+            num_filtered=num_filtered,
+        )
+        codes = sample_audio_rows(h, audio_w, force_codes=force, allow_eoa=allow_eoa, **params)
+        tokens = sample_text_tokens(h, text_w, allowed_mask=plain_mask, **params)
+        assert int(codes[0, 0]) == 123
+        assert not bool((codes == AUDIO_PAD_TOKEN_ID).any())
+        assert not bool((codes[~allow_eoa] == AUDIO_EOS_TOKEN_ID).any())
+        assert plain_mask.gather(1, tokens[:, None]).all()
+        return torch.cat((codes, tokens[:, None]), dim=1)
+
+    # Moving a request into a mixed batch must preserve its seeded draws.
+    unfiltered = draw([-1] * bsz, [1.0] * bsz, 0)
+    filtered = draw([32, 16, -1], [1.0, 0.9, 0.95], bsz)
+    mixed = draw([32, -1, -1], [1.0] * bsz, 1)
+    assert torch.equal(mixed[0], filtered[0])
+    assert torch.equal(mixed[1:], unfiltered[1:])
+    mixed = draw([-1] * bsz, [1.0, 1.0, 0.95], 1)
+    assert torch.equal(mixed[:2], unfiltered[:2])
+    assert torch.equal(mixed[2], filtered[2])
 
     capped = softcap_logits(torch.tensor([-1000.0, 0.0, 1000.0]), cap=15.0)
     assert torch.allclose(capped, torch.tensor([-15.0, 0.0, 15.0]), atol=1e-4)

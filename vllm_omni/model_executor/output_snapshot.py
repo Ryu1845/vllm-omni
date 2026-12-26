@@ -58,6 +58,28 @@ class PackedOutputSnapshot(dict):
         return tree_unflatten(leaves, self._spec)
 
 
+class FrameRowsSnapshot(PackedOutputSnapshot):
+    """One audio frame per request, with empty rows for requests that did not sample."""
+
+    def __init__(self, frames: torch.Tensor, valid: list[bool], *, partitioned: bool = False) -> None:
+        dict.__init__(self, {"codes": {"audio": self._rows(frames, valid)}})
+        self._frames = frames
+        self._valid = valid
+        self._partitioned = partitioned
+        self.producer_event = None
+
+    @staticmethod
+    def _rows(frames: torch.Tensor, valid: list[bool]) -> list[torch.Tensor]:
+        empty = frames.new_empty((0, frames.shape[-1]))
+        return [row if ok else empty for row, ok in zip(frames.split(1), valid, strict=True)]
+
+    def copy_to_cpu(self, copy_tensor):
+        rows = self._rows(copy_tensor(self._frames), self._valid)
+        if self._partitioned:
+            return RequestOutputSnapshot([{"codes.audio": row} for row in rows])
+        return {"codes": {"audio": rows}}
+
+
 def pack_output_snapshot(
     payload: dict[str, Any],
     slot: dict[tuple[Any, ...], torch.Tensor],

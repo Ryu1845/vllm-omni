@@ -18,6 +18,7 @@ from safetensors import safe_open
 from torch import nn
 from torch.nn.attention import sdpa_kernel
 from vllm.logger import init_logger
+from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.transformers_utils.repo_utils import try_to_load_from_cache
 
 from vllm_omni.model_executor.models.zonos3_small.audio_tokenizer import (
@@ -50,10 +51,7 @@ def rope_table(
 
 
 def apply_interleaved_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Apply interleaved RoPE to ``x [..., H, D]`` with fp32 ``cos``/``sin`` broadcastable to ``[..., H, D/2]``."""
-    xf = x.float().unflatten(-1, (-1, 2))
-    x0, x1 = xf[..., 0], xf[..., 1]
-    return torch.stack((x0 * cos - x1 * sin, x0 * sin + x1 * cos), dim=-1).flatten(-2).type_as(x)
+    return ApplyRotaryEmb.forward_static(x, cos, sin, is_neox_style=False, enable_fp32_compute=True)
 
 
 class WaveLayer(nn.Module):
@@ -87,7 +85,7 @@ class WaveLayer(nn.Module):
                 * (-math.log(ROTATION_PERIOD) * 2 / self.head_width)
             )
             phases = torch.arange(positions, device=device, dtype=torch.float64)[:, None] * frequencies[None]
-            self.rotations[key] = (phases.cos()[:, None].float(), phases.sin()[:, None].float())
+            self.rotations[key] = (phases.cos().float(), phases.sin().float())
         return self.rotations[key]
 
     def attend(self, tokens: torch.Tensor, first: int, last: int) -> torch.Tensor:
@@ -460,8 +458,7 @@ class RefcompTransformer(nn.Module):
         frame_index: torch.Tensor,
         rope: torch.Tensor,
     ) -> torch.Tensor:
-        cs = rope[segment_positions(cu_frames, z.shape[0])]
-        cos, sin = cs[..., 0].unsqueeze(1), cs[..., 1].unsqueeze(1)
+        cos, sin = rope[segment_positions(cu_frames, z.shape[0])].unbind(-1)
         h = self.w_in(self.in_norm(z))
         cu = cu_frames.tolist()
         for layer in self.layers:

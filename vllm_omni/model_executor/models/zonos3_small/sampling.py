@@ -43,16 +43,19 @@ def _sample_from_logits(
     top_p: torch.Tensor,
     seeds: torch.Tensor,
     step_counters: torch.Tensor,
-    use_gumbel: bool,
+    num_filtered: int,
     num_codebooks: int = 1,
 ) -> torch.Tensor:
-    if use_gumbel and logits.is_cuda:
+    # Keep the RNG for each request independent of its batch neighbours.
+    # Only mixed CUDA batches need both draws. The host count avoids a GPU sync.
+    unfiltered = None
+    if logits.is_cuda and num_filtered < seeds.shape[0]:
         from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 
         rows = torch.arange(logits.shape[0], device=logits.device)
         req_idx = rows // num_codebooks
         pos = step_counters[req_idx] * num_codebooks + rows % num_codebooks
-        return gumbel_sample(
+        unfiltered = gumbel_sample(
             logits,
             req_idx,
             temperature.clamp_min(0),
@@ -61,6 +64,8 @@ def _sample_from_logits(
             apply_temperature=True,
             is_drafting=False,
         )
+        if num_filtered == 0:
+            return unfiltered
 
     uniform = _splitmix64_uniform(seeds, step_counters, num_codebooks).reshape(-1)
     if num_codebooks > 1:
@@ -86,7 +91,10 @@ def _sample_from_logits(
     cdf = torch.cumsum(probs, dim=-1)
     picked_pos = torch.searchsorted(cdf, uniform[:, None].clamp(max=1.0 - 1e-7)).clamp(max=vocab - 1)
     sampled = sorted_indices.gather(1, picked_pos).squeeze(-1)
-    return torch.where(greedy, sorted_indices[:, 0], sampled)
+    sampled = torch.where(greedy, sorted_indices[:, 0], sampled)
+    if unfiltered is not None:
+        return torch.where((top_k > 0) | (top_p < 1.0), sampled, unfiltered)
+    return sampled
 
 
 def sample_audio_rows(
@@ -100,8 +108,8 @@ def sample_audio_rows(
     top_p: torch.Tensor,
     seeds: torch.Tensor,
     step_counters: torch.Tensor,
+    num_filtered: int,
     softcap: float = LOGIT_SOFTCAP,
-    use_gumbel: bool = False,
 ) -> torch.Tensor:
     """Sample ``[B, 10]`` audio codes in parallel from ``hidden_states [B, D]``.
 
@@ -117,7 +125,7 @@ def sample_audio_rows(
     logits = softcap_logits(raw_logits, softcap)
     logits[:, AUDIO_PAD_TOKEN_ID] = float("-inf")
     logits[:, AUDIO_EOS_TOKEN_ID].masked_fill_(~allow_eoa.reshape(-1), float("-inf"))
-    sampled = _sample_from_logits(logits, temperature, top_k, top_p, seeds, step_counters, use_gumbel, NUM_CODEBOOKS)
+    sampled = _sample_from_logits(logits, temperature, top_k, top_p, seeds, step_counters, num_filtered, NUM_CODEBOOKS)
     return torch.where(force_codes >= 0, force_codes, sampled.view(bsz, NUM_CODEBOOKS))
 
 
@@ -131,8 +139,8 @@ def sample_text_tokens(
     top_p: torch.Tensor,
     seeds: torch.Tensor,
     step_counters: torch.Tensor,
+    num_filtered: int,
     softcap: float = LOGIT_SOFTCAP,
-    use_gumbel: bool = False,
 ) -> torch.Tensor:
     """Sample ``[B]`` text token IDs from ``hidden_states [B, D]`` with per-row ``allowed_mask [B, V]``."""
     bsz = hidden_states.shape[0]
@@ -141,7 +149,7 @@ def sample_text_tokens(
 
     logits = softcap_logits(F.linear(hidden_states, text_head_weight), softcap)
     logits.masked_fill_(~allowed_mask, float("-inf"))
-    return _sample_from_logits(logits, temperature, top_k, top_p, seeds, step_counters, use_gumbel)
+    return _sample_from_logits(logits, temperature, top_k, top_p, seeds, step_counters, num_filtered)
 
 
 def build_prefix_force_table(prefix_codes: torch.Tensor) -> torch.Tensor:

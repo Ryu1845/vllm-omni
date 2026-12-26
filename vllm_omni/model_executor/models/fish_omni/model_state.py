@@ -33,7 +33,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_omni.model_executor.models.fish_omni.reference_sampling import resolve_epsilon_cutoff
 from vllm_omni.model_executor.models.fish_omni.sampling import DEFAULT_REFERENCE_TOP_P, parse_reference_top_p
-from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot
+from vllm_omni.model_executor.output_snapshot import FrameRowsSnapshot
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker_v2.warmup import is_warmup_request
 
@@ -63,28 +63,6 @@ def _frame_seed(seed: int, frame: int) -> int:
     x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
     x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _MASK64
     return x ^ (x >> 31)
-
-
-class _FrameRowsSnapshot(PackedOutputSnapshot):
-    """One owned ``[num_reqs, 11]`` frame tensor; rows that sampled nothing are empty."""
-
-    def __init__(self, frames: torch.Tensor, valid: list[bool], *, partitioned: bool) -> None:
-        dict.__init__(self, {"codes": {"audio": self._rows(frames, valid)}})
-        self._frames = frames
-        self._valid = valid
-        self._partitioned = partitioned
-        self.producer_event = None
-
-    @staticmethod
-    def _rows(frames: torch.Tensor, valid: list[bool]) -> list[torch.Tensor]:
-        empty = frames.new_empty((0, frames.shape[-1]))
-        return [row if ok else empty for row, ok in zip(frames.split(1), valid, strict=True)]
-
-    def copy_to_cpu(self, copy_tensor):
-        rows = self._rows(copy_tensor(self._frames), self._valid)
-        if self._partitioned:
-            return RequestOutputSnapshot([{"codes.audio": row} for row in rows])
-        return {"codes": {"audio": rows}}
 
 
 class _SuspendedRequest:
@@ -485,7 +463,7 @@ class FishOmniModelState(OmniModelState, MambaHybridModelState):
         num_reqs = input_batch.num_reqs
         frames = self.buffers.sampled_frames[:num_reqs].clone()
         valid = self._valid_rows[:num_reqs] if len(self._valid_rows) >= num_reqs else [False] * num_reqs
-        return hidden, _FrameRowsSnapshot(frames, valid, partitioned=self._partitioned)
+        return hidden, FrameRowsSnapshot(frames, valid, partitioned=self._partitioned)
 
 
 def create_fish_omni_model_state(vllm_config, model, encoder_cache, device):

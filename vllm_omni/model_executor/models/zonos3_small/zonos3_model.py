@@ -104,7 +104,7 @@ def qk_norm_rope(
     shape = (q.shape[-1],)
     q_norm = F.rms_norm(q.float(), shape, eps=eps) * temperature.abs().view(1, -1, 1)
     k_norm = F.rms_norm(k.float(), shape, eps=eps)
-    cos, sin = rope_cache[positions.long()].unsqueeze(1).unbind(-1)
+    cos, sin = rope_cache[positions.long()].unbind(-1)
     return apply_interleaved_rope(q_norm, cos, sin).to(q.dtype), apply_interleaved_rope(k_norm, cos, sin).to(k.dtype)
 
 
@@ -714,7 +714,7 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
         *,
         has_audio: bool,
         has_text: bool,
-        use_gumbel: bool,
+        num_filtered: int,
     ) -> None:
         """Run active output head(s), GPU AudioSpan un-shearing, and feedback row update without host sync."""
         n_tokens = hidden.shape[0]
@@ -725,7 +725,7 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
         sample_rows = buf.sample_rows[:n_sample].clamp(max=max(0, n_tokens - 1))
         sample_h = hidden[sample_rows]
 
-        if has_audio and not has_text and use_gumbel and hidden.is_cuda and 1 <= n_sample <= 32:
+        if has_audio and not has_text and num_filtered == 0 and hidden.is_cuda and 1 <= n_sample <= 32:
             entry = self._sample_audio_graphs.get(n_sample)
             if entry is None:
                 if self._sample_graph_pool is None:
@@ -735,11 +735,11 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
                 saved_valid = buf.sample_valid[:n_sample].clone()
                 buf.sample_slots[:n_sample].fill_(buf.dummy_slot)
                 buf.sample_valid[:n_sample].zero_()
-                self._sample_step(buf, static_h, has_audio=True, has_text=False, use_gumbel=True)
+                self._sample_step(buf, static_h, has_audio=True, has_text=False, num_filtered=0)
                 torch.accelerator.synchronize()
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, pool=self._sample_graph_pool):
-                    self._sample_step(buf, static_h, has_audio=True, has_text=False, use_gumbel=True)
+                    self._sample_step(buf, static_h, has_audio=True, has_text=False, num_filtered=0)
                 buf.sample_slots[:n_sample].copy_(saved_slots)
                 buf.sample_valid[:n_sample].copy_(saved_valid)
                 entry = (g, static_h)
@@ -749,7 +749,7 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
             g.replay()
             return
 
-        self._sample_step(buf, sample_h, has_audio=has_audio, has_text=has_text, use_gumbel=use_gumbel)
+        self._sample_step(buf, sample_h, has_audio=has_audio, has_text=has_text, num_filtered=num_filtered)
 
     def _sample_step(
         self,
@@ -758,7 +758,7 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
         *,
         has_audio: bool,
         has_text: bool,
-        use_gumbel: bool,
+        num_filtered: int,
     ) -> None:
         """Sample and advance the same request buffers in eager execution and CUDA graph replay."""
         n_sample = sample_h.shape[0]
@@ -792,7 +792,7 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
                 seeds=seeds,
                 step_counters=steps,
                 softcap=self.config.final_logit_softcapping,
-                use_gumbel=use_gumbel,
+                num_filtered=num_filtered,
             )
 
             is_eoa = audio_codes == AUDIO_EOS_TOKEN_ID
@@ -831,7 +831,7 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
                 seeds=seeds,
                 step_counters=steps,
                 softcap=self.config.final_logit_softcapping,
-                use_gumbel=use_gumbel,
+                num_filtered=num_filtered,
             )
             buf.sampled_text[:n_sample].copy_(text_toks)
             text_done = (text_toks == buf.slot_stop_token[s_slots]) | (next_step >= buf.slot_max_steps[s_slots])

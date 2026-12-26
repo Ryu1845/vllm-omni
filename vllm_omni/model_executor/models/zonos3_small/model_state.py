@@ -43,31 +43,9 @@ from vllm_omni.model_executor.models.zonos3_small.processing import (
     build_translate_prompt,
 )
 from vllm_omni.model_executor.models.zonos3_small.sampling import build_prefix_force_table
-from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot
+from vllm_omni.model_executor.output_snapshot import FrameRowsSnapshot
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker_v2.warmup import is_warmup_request
-
-
-class Zonos3OutputSnapshot(PackedOutputSnapshot):
-    """Per-step GPU frame snapshot (zero-sync D2H via ``OmniAsyncOutput``)."""
-
-    def __init__(self, frames: torch.Tensor, valid: list[bool], *, partitioned: bool = False) -> None:
-        dict.__init__(self, {"codes": {"audio": self._rows(frames, valid)}})
-        self._frames = frames
-        self._valid = valid
-        self._partitioned = partitioned
-        self.producer_event = None
-
-    @staticmethod
-    def _rows(frames: torch.Tensor, valid: list[bool]) -> list[torch.Tensor]:
-        empty = frames.new_empty((0, frames.shape[-1]))
-        return [row if ok else empty for row, ok in zip(frames.split(1), valid, strict=True)]
-
-    def copy_to_cpu(self, copy_tensor):
-        rows = self._rows(copy_tensor(self._frames), self._valid)
-        if self._partitioned:
-            return RequestOutputSnapshot([{"codes.audio": row} for row in rows])
-        return {"codes": {"audio": rows}}
 
 
 @dataclass
@@ -76,7 +54,7 @@ class _RequestTrack:
     text_mask_id: int
     prompt_rows: Rows
     override_embeds: torch.Tensor | None = None
-    unfiltered_sampling: bool = True
+    filtered: bool = False
 
 
 class Zonos3ModelState(OmniModelState, MambaHybridModelState):
@@ -93,7 +71,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         self._valid_rows: list[bool] = []
         self._has_audio: bool = False
         self._has_text: bool = False
-        self._use_gumbel: bool = True
+        self._num_filtered = 0
 
         pin = device.type == "cuda"
         max_tok = self.step_buffers.max_num_tokens
@@ -282,10 +260,10 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
 
         temperature = sampling_value("temperature", 1.0)
         top_k = int(sampling_value("top_k", -1))
-        top_p = sampling_value("top_p", 1.0)
+        top_p = float(np.float32(sampling_value("top_p", 1.0)))
         raw_seed = info.get("seed", getattr(params, "seed", None))
         seed = int(raw_seed) if isinstance(raw_seed, (int, float, str)) else secrets.randbits(31)
-        self._tracks_by_slot[req_index].unfiltered_sampling = (top_k <= 0) and (top_p >= 1.0)
+        self._tracks_by_slot[req_index].filtered = top_k > 0 or top_p < 1.0
 
         buf = self.step_buffers
         buf.slot_temperature[req_index] = temperature
@@ -357,7 +335,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         valid_flags: list[bool] = []
         has_audio = False
         has_text = False
-        use_gumbel = True
+        num_filtered = 0
         for idx in range(num_reqs):
             slot = int(slots[idx])
             start = int(starts[idx])
@@ -399,8 +377,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
                     has_audio = True
                 else:
                     has_text = True
-                if not track.unfiltered_sampling:
-                    use_gumbel = False
+                num_filtered += track.filtered
             cpu_s_rows[idx] = start + count - 1
             cpu_s_slots[idx] = slot
             cpu_s_valid[idx] = will_sample
@@ -417,7 +394,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         self._valid_rows = valid_flags
         self._has_audio = has_audio
         self._has_text = has_text
-        self._use_gumbel = use_gumbel
+        self._num_filtered = num_filtered
 
     def sample_determined_tokens(self, batch, sampler):
         num_reqs = int(batch.num_reqs)
@@ -446,8 +423,8 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
             num_reqs,
             has_audio=self._has_audio,
             has_text=self._has_text,
-            use_gumbel=self._use_gumbel,
+            num_filtered=self._num_filtered,
         )
         frames = self.step_buffers.emitted_audio_frame[:num_reqs].clone()
         valid = self._valid_rows[:num_reqs] if len(self._valid_rows) >= num_reqs else [False] * num_reqs
-        return hidden, Zonos3OutputSnapshot(frames, valid, partitioned=self._partitioned)
+        return hidden, FrameRowsSnapshot(frames, valid, partitioned=self._partitioned)

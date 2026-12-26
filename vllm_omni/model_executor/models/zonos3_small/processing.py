@@ -15,6 +15,7 @@ import numpy as np
 import regex as re
 import torch
 from transformers import BatchFeature
+from vllm.multimodal.audio import resample_audio_soxr
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.parse import MultiModalDataItems, MultiModalDataParser
 from vllm.multimodal.processing import (
@@ -484,10 +485,8 @@ def resample_to_44k(waveform: torch.Tensor, orig_sr: int) -> torch.Tensor:
     """Resample 1D float32 mono waveform to 44.1 kHz using ``soxr``."""
     if orig_sr == SAMPLE_RATE_HZ:
         return waveform.float()
-    import soxr
-
-    resampled = soxr.resample(waveform.detach().cpu().float().numpy(), orig_sr, SAMPLE_RATE_HZ)
-    return torch.from_numpy(resampled).float()
+    audio = waveform.detach().cpu().float().numpy()
+    return torch.from_numpy(resample_audio_soxr(audio, orig_sr=orig_sr, target_sr=SAMPLE_RATE_HZ))
 
 
 def audio_context_rows(num_samples_44k: int, x: int = REFCOMP_X_USER) -> int:
