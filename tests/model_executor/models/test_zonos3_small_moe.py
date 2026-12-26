@@ -5,12 +5,12 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import dequantize_to_dtype
 from vllm.platforms import current_platform
 
 from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.haru.router import BiasedLogitsTopKRouter
-from vllm_omni.model_executor.models.zonos3_small.nvfp4 import dequantize_nvfp4
-from vllm_omni.model_executor.models.zonos3_small.nvfp4_moe import FlashInferNvfp4Experts
+from vllm_omni.quantization.flashinfer_moe import FlashInferNvfp4Experts
 from vllm_omni.transformers_utils.configs.zonos3_small import Zonos3SmallConfig
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "H100"}, num_cards=1)]
@@ -29,7 +29,7 @@ def test_nvfp4_experts_graph_replay() -> None:
     owner = torch.nn.Module()
     owner.register_buffer("expert_bias", torch.linspace(-1, 1, e, device="cuda"))
     router = BiasedLogitsTopKRouter(config.num_experts_per_tok, e, owner)
-    experts = FlashInferNvfp4Experts(config, router, max_tokens=128).to("cuda")
+    experts = FlashInferNvfp4Experts(router, h, i, max_tokens=128).to("cuda")
     generator = torch.Generator(device="cuda").manual_seed(17)
 
     def randn(*shape: int) -> torch.Tensor:
@@ -39,8 +39,8 @@ def test_nvfp4_experts_graph_replay() -> None:
         experts.load_weights([("down_proj", randn(e, h, i) / i**0.5), ("gate_up_proj", randn(e, 2 * i, h) / h**0.5)])
     )
     assert loaded == set(dict(experts.named_parameters()))
-    w1 = dequantize_nvfp4(experts.w1, experts.w1_scale, experts.w1_global_scale)
-    w2 = dequantize_nvfp4(experts.w2, experts.w2_scale, experts.w2_global_scale)
+    w1 = dequantize_to_dtype(experts.w1, experts.w1_scale, experts.w1_global_scale, torch.bfloat16, swizzle=False)
+    w2 = dequantize_to_dtype(experts.w2, experts.w2_scale, experts.w2_global_scale, torch.bfloat16, swizzle=False)
     compiled = torch.compile(experts, backend="eager", fullgraph=True, dynamic=True)
     for n in (1, 16, 128):
         x = randn(n, h)

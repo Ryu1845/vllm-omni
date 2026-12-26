@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Prompt builders, delay-shear audio span tracking, and tokenizer helpers for Zonos3-Small."""
+"""Prompt builders and tokenizer helpers for Zonos3-Small."""
 
 from __future__ import annotations
 
 import enum
 import math
-from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple, Protocol
+from functools import cache
+from typing import NamedTuple
 
 import regex as re
 import torch
@@ -21,20 +21,16 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     AUDIO_TOKEN_ID,
     BOS_TOKEN_ID,
     BPE_OFFSET,
-    CODEBOOK_SIZE,
     END_TOKEN_ID,
     EOS_TOKEN_ID,
-    EOT_TOKEN_ID,
     FRAME_WIDTH,
     GENERATE_TOKEN_ID,
     MAX_PROMPT_ROWS,
-    MORE_TOKEN_ID,
     NUM_CODEBOOKS,
     PAUSES_TOKEN_ID,
     REFCOMP_X_TTS,
     REFCOMP_X_USER,
     SPECIAL_TOKENS,
-    STREAM_TOKEN_ID,
     SYSTEM_TOKEN_ID,
     TEXT_PAD_TOKEN_ID,
     TEXT_VOCAB_SIZE,
@@ -42,27 +38,15 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     TTS_TOKEN_ID,
     USER_TOKEN_ID,
     pause_bucket,
-    special_surface,
 )
 
 SPECIAL_SURFACE_RE = re.compile(r"\[(?P<bc>backchannel:)?speaker[: ](?P<k>\d{1,2})\]|\[pause:(?P<p>\d+(?:\.\d+)?)s?\]")
 
 MASK_NAMES: tuple[str, ...] = ("PLAIN", "TRANSCRIPT", "RAW")
-_TEXT_MASKS: dict[str, torch.Tensor] | None = None
 
 
 class PromptTooLongError(ValueError):
     """Raised when a constructed prompt exceeds ``max_rows``."""
-
-
-class TextEncoder(Protocol):
-    """Minimal tokenizer interface used by prompt builders."""
-
-    def text_ids(self, text: str) -> list[int]: ...
-
-    def chat_text_ids(self, text: str) -> list[int]: ...
-
-    def decode(self, ids: Sequence[int]) -> str: ...
 
 
 class Zonos3TextTokenizer:
@@ -122,32 +106,6 @@ class Zonos3TextTokenizer:
             out.extend(self.text_ids(text[pos:]))
         return out
 
-    def decode(self, ids: Sequence[int]) -> str:
-        parts: list[str] = []
-        bpe_buf: list[int] = []
-
-        def _flush() -> None:
-            if not bpe_buf:
-                return
-            raw = [i - self._offset for i in bpe_buf] if self._offset else bpe_buf
-            decode_fn = getattr(self._backend, "decode")
-            try:
-                parts.append(decode_fn(raw, skip_special_tokens=False))
-            except TypeError:
-                parts.append(decode_fn(raw))
-            bpe_buf.clear()
-
-        for tok in ids:
-            tid = int(tok)
-            surf = special_surface(tid)
-            if surf is not None:
-                _flush()
-                parts.append(surf)
-            elif BPE_OFFSET <= tid < SYSTEM_TOKEN_ID:
-                bpe_buf.append(tid)
-        _flush()
-        return "".join(parts)
-
 
 def normalize_text(text: str, language: str | None) -> str:
     """Optionally normalize text to spoken form using ``zyphra-textnorm`` if installed."""
@@ -163,6 +121,7 @@ def normalize_text(text: str, language: str | None) -> str:
     return str(zyphra_textnorm.normalize(text, language))
 
 
+@cache
 def _build_text_masks() -> dict[str, torch.Tensor]:
     bpe = torch.zeros(TEXT_VOCAB_SIZE, dtype=torch.bool)
     bpe[BPE_OFFSET + 2 : SYSTEM_TOKEN_ID] = True
@@ -179,23 +138,7 @@ def _build_text_masks() -> dict[str, torch.Tensor]:
 
 def text_mask(name: str) -> torch.Tensor:
     """Return bool mask ``[TEXT_VOCAB_SIZE]`` where True indicates a token may be sampled."""
-    global _TEXT_MASKS
-    if _TEXT_MASKS is None:
-        _TEXT_MASKS = _build_text_masks()
-    return _TEXT_MASKS[name]
-
-
-def text_row(token: int) -> torch.Tensor:
-    row = torch.full((FRAME_WIDTH,), AUDIO_PAD_TOKEN_ID, dtype=torch.long)
-    row[NUM_CODEBOOKS] = int(token)
-    return row
-
-
-def audio_row(codes: torch.Tensor | Sequence[int]) -> torch.Tensor:
-    row = torch.empty(FRAME_WIDTH, dtype=torch.long)
-    row[:NUM_CODEBOOKS] = torch.as_tensor(codes, dtype=torch.long).reshape(NUM_CODEBOOKS)
-    row[NUM_CODEBOOKS] = TEXT_PAD_TOKEN_ID
-    return row
+    return _build_text_masks()[name]
 
 
 def chunk_max_frames(text: str) -> int:
@@ -206,71 +149,6 @@ def chunk_max_frames(text: str) -> int:
 class Mode(enum.Enum):
     AUDIO = "audio"
     TEXT = "text"
-    WAIT = "wait"
-    DONE = "done"
-
-
-class AudioSpan:
-    """Delay-sheared 10-codebook audio span.
-
-    Span row ``j`` holds codebook ``c`` of frame ``f = j - c``. Rows ``0..F0-1`` belong to
-    the forced prefix; sampling starts at row ``F0``. EOA may be sampled in any codebook from
-    frame ``max(F0, 1)`` onward, and codebook 0 is forced to EOA at ``max_frames``.
-    """
-
-    def __init__(self, max_frames: int, prefix: torch.Tensor | None = None) -> None:
-        self.prefix = None if prefix is None or len(prefix) == 0 else prefix.to(torch.long)
-        self.f0 = 0 if self.prefix is None else len(self.prefix)
-        if max_frames < 1:
-            raise ValueError("max_frames must be >= 1")
-        self.max_frames = self.f0 + int(max_frames)
-        self.j = self.f0
-        self.rows: list[torch.Tensor] = []
-        self.end: int | None = None
-        self.length_stop = False
-        self.emitted = self.f0
-
-    @property
-    def complete(self) -> bool:
-        return self.end is not None and self.j > self.end + NUM_CODEBOOKS - 1
-
-    def controls(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(force [10], allow_eoa [10])`` for the current span row ``j``."""
-        j = self.j
-        force = torch.full((NUM_CODEBOOKS,), -1, dtype=torch.long)
-        allow = torch.zeros(NUM_CODEBOOKS, dtype=torch.bool)
-        for c in range(NUM_CODEBOOKS):
-            f = j - c
-            if self.prefix is not None and 0 <= f < self.f0:
-                force[c] = self.prefix[f, c]
-            else:
-                allow[c] = f >= max(self.f0, 1)
-        if self.end is None and j == self.max_frames:
-            force[0] = AUDIO_EOS_TOKEN_ID
-        return force, allow
-
-    def push(self, codes: torch.Tensor | Sequence[int]) -> torch.Tensor | None:
-        """Record one sampled row; return newly completed un-sheared ``int16 [F, 10]`` frames or None."""
-        row = torch.as_tensor(codes, dtype=torch.long).reshape(NUM_CODEBOOKS).clone()
-        j = self.j
-        self.rows.append(row)
-        if self.end is None:
-            ended = (row == AUDIO_EOS_TOKEN_ID).nonzero().flatten()
-            if len(ended):
-                c_max = int(ended[-1])
-                self.end = max(j - c_max, 0)
-                self.length_stop = j == self.max_frames and c_max == 0
-        self.j += 1
-        last = j - (NUM_CODEBOOKS - 1)
-        stop = last + 1 if self.end is None else min(last + 1, self.end)
-        if stop <= self.emitted:
-            return None
-        frames = torch.empty(stop - self.emitted, NUM_CODEBOOKS, dtype=torch.long)
-        for idx, f in enumerate(range(self.emitted, stop)):
-            for c in range(NUM_CODEBOOKS):
-                frames[idx, c] = self.rows[f + c - self.f0][c]
-        self.emitted = stop
-        return frames.clamp_(max=CODEBOOK_SIZE - 1).to(torch.int16)
 
 
 @dataclass(frozen=True)
@@ -345,7 +223,6 @@ class TaskPrompt:
     text_mask_name: str = "PLAIN"
     stop_token_id: int = END_TOKEN_ID
     prefix_codes: torch.Tensor | None = None
-    cut: int = 0
 
 
 def _check_codes(codes: torch.Tensor) -> torch.Tensor:
@@ -427,7 +304,7 @@ def _normalize_instructions(instructions: str | Sequence[str] | None) -> list[st
 
 
 def _append_references(
-    tok: TextEncoder, ops: list[PromptOp], voices: Sequence[Reference], x_tts: int = REFCOMP_X_TTS
+    tok: Zonos3TextTokenizer, ops: list[PromptOp], voices: Sequence[Reference], x_tts: int = REFCOMP_X_TTS
 ) -> None:
     for k, voice in enumerate(voices, 1):
         ops.append(_t(SPECIAL_TOKENS[f"speaker:{k}"]))
@@ -438,7 +315,7 @@ def _append_references(
 
 
 def build_tts_prompt(
-    tok: TextEncoder,
+    tok: Zonos3TextTokenizer,
     text: str,
     voices: Sequence[Reference] = (),
     instructions: str | Sequence[str] | None = None,
@@ -452,7 +329,6 @@ def build_tts_prompt(
     if pauses:
         ops.append(_t(PAUSES_TOKEN_ID))
     _append_references(tok, ops, voices, x_tts=x_tts)
-    cut = len(ops) if voices else 0
     for instr in _normalize_instructions(instructions):
         _append_text(ops, tok.chat_text_ids(" " + instr))
     for turn in history:
@@ -463,51 +339,11 @@ def build_tts_prompt(
     ops.append(_t(USER_TOKEN_ID))
     _append_text(ops, tok.chat_text_ids(text))
     ops.append(_t(ASSISTANT_TOKEN_ID, AUDIO_TOKEN_ID))
-    return TaskPrompt(ops=ops, mode=Mode.AUDIO, max_steps=max_frames or chunk_max_frames(text), cut=cut)
-
-
-def build_tts_stream_prefix(
-    tok: TextEncoder,
-    voices: Sequence[Reference] = (),
-    instructions: str | Sequence[str] | None = None,
-    *,
-    x_tts: int = REFCOMP_X_TTS,
-) -> tuple[list[PromptOp], int]:
-    ops: list[PromptOp] = [_t(SYSTEM_TOKEN_ID, TTS_TOKEN_ID, STREAM_TOKEN_ID)]
-    _append_references(tok, ops, voices, x_tts=x_tts)
-    cut = len(ops) if voices else 0
-    for instr in _normalize_instructions(instructions):
-        _append_text(ops, tok.chat_text_ids(" " + instr))
-    return ops, cut
-
-
-def build_tts_stream_chunk_rows(
-    tok: TextEncoder,
-    chunk_text: str,
-    *,
-    is_first: bool,
-    eot: bool,
-    speaker: int | None = None,
-) -> list[torch.Tensor]:
-    ids: list[int] = []
-    if is_first:
-        ids.append(USER_TOKEN_ID)
-        if speaker is not None:
-            ids.append(SPECIAL_TOKENS[f"speaker:{int(speaker)}"])
-        ids.extend(tok.chat_text_ids(chunk_text))
-    else:
-        ids.append(MORE_TOKEN_ID)
-        ids.extend(tok.chat_text_ids(" " + chunk_text))
-    if eot:
-        ids.append(EOT_TOKEN_ID)
-    if is_first:
-        ids.append(ASSISTANT_TOKEN_ID)
-    ids.append(AUDIO_TOKEN_ID)
-    return [text_row(t) for t in ids]
+    return TaskPrompt(ops=ops, mode=Mode.AUDIO, max_steps=max_frames or chunk_max_frames(text))
 
 
 def build_asr_prompt(
-    tok: TextEncoder,
+    tok: Zonos3TextTokenizer,
     codes: torch.Tensor,
     instructions: str | Sequence[str] | None = None,
     pauses: bool = False,
@@ -527,7 +363,7 @@ def build_asr_prompt(
 
 
 def build_translate_prompt(
-    tok: TextEncoder,
+    tok: Zonos3TextTokenizer,
     codes: torch.Tensor,
     language: str = "English",
     max_tokens: int = 1024,
@@ -540,7 +376,7 @@ def build_translate_prompt(
 
 
 def build_chat_prompt(
-    tok: TextEncoder,
+    tok: Zonos3TextTokenizer,
     turns: Sequence[ChatTurn],
     task: str = "chat",
     max_tokens: int = 1024,
@@ -571,7 +407,7 @@ def build_chat_prompt(
     return TaskPrompt(ops=ops, mode=Mode.TEXT, max_steps=max_tokens, text_mask_name="PLAIN", stop_token_id=END_TOKEN_ID)
 
 
-def build_generate_prompt(tok: TextEncoder, prompt: str, max_frames: int = 30 * 15) -> TaskPrompt:
+def build_generate_prompt(tok: Zonos3TextTokenizer, prompt: str, max_frames: int = 30 * 15) -> TaskPrompt:
     if not prompt.strip():
         return build_raw_audio_prompt(None, max_frames)
     ops: list[PromptOp] = [_t(SYSTEM_TOKEN_ID, GENERATE_TOKEN_ID)]
@@ -587,63 +423,35 @@ def build_raw_audio_prompt(prefix: torch.Tensor | None, max_frames: int = 30 * 1
     return TaskPrompt(ops=ops, mode=Mode.AUDIO, max_steps=max_frames, prefix_codes=prefix)
 
 
-def build_raw_text_prompt(tok: TextEncoder, text: str, max_tokens: int = 256) -> TaskPrompt:
-    ops: list[PromptOp] = [_t(BOS_TOKEN_ID, *tok.text_ids(text))]
-    return TaskPrompt(ops=ops, mode=Mode.TEXT, max_steps=max_tokens, text_mask_name="RAW", stop_token_id=EOS_TOKEN_ID)
+def build_speech_prompt(
+    tok: Zonos3TextTokenizer,
+    info: Mapping[str, object],
+    codes: torch.Tensor | None,
+    *,
+    x_tts: int = REFCOMP_X_TTS,
+) -> TaskPrompt:
+    """Use the same prompt for API row counting and runner materialization."""
+    task = info.get("task")
+    text = str(info.get("text", ""))
+    limit = info.get("max_frames")
+    max_frames = int(limit) if isinstance(limit, (int, float)) else None
+    if task == "generate":
+        return build_generate_prompt(tok, text, max_frames=max_frames or 300)
+    if task == "continue":
+        if codes is None:
+            raise ValueError("task='continue' requires ref_audio_wav or ref_codes")
+        return build_raw_audio_prompt(codes, max_frames=max_frames or 300)
 
-
-class StreamedTTSBuffer:
-    """Incremental word-boundary chunker for streamed-text TTS (``<stream>`` layout)."""
-
-    MIN_FIRST_WORDS = 3
-
-    def __init__(
-        self,
-        tok: TextEncoder,
-        *,
-        speaker: int | None = None,
-        max_frames_fn: Callable[[str], int] = chunk_max_frames,
-        language: str | None = None,
-    ) -> None:
-        self.tok = tok
-        self.speaker = speaker
-        self.max_frames_fn = max_frames_fn
-        self.language = language
-        self._buf = ""
-        self._ended = False
-        self._chunks = 0
-        self.pending_rows: deque[torch.Tensor] = deque()
-
-    def feed(self, text: str) -> None:
-        if self._ended:
-            raise RuntimeError("feed() after end()")
-        self._buf += text
-
-    def end(self) -> None:
-        self._ended = True
-
-    def pop_chunk(self) -> tuple[list[torch.Tensor], int, bool] | None:
-        """Pop the next ready chunk as ``(rows, max_frames, is_eot)``, or None if waiting."""
-        if self._ended:
-            words = self._buf.split()
-            rest = ""
-        else:
-            cut = max((i for i, ch in enumerate(self._buf) if ch.isspace()), default=-1)
-            words = self._buf[: cut + 1].split()
-            rest = self._buf[cut + 1 :]
-        if not words or (self._chunks == 0 and not self._ended and len(words) < self.MIN_FIRST_WORDS):
-            return None
-        self._buf = rest
-        chunk_text = " ".join(words)
-        if self.language:
-            chunk_text = normalize_text(chunk_text, self.language)
-        eot = self._ended and not rest
-        rows = build_tts_stream_chunk_rows(
-            self.tok,
-            chunk_text,
-            is_first=(self._chunks == 0),
-            eot=eot,
-            speaker=self.speaker,
-        )
-        self._chunks += 1
-        return rows, self.max_frames_fn(chunk_text), eot
+    ref_text = info.get("ref_text")
+    voices = [Reference(codes, str(ref_text) if ref_text else None)] if codes is not None else []
+    instructions = info.get("instructions")
+    return build_tts_prompt(
+        tok,
+        text,
+        voices=voices,
+        instructions=instructions if isinstance(instructions, (str, list)) else None,
+        pauses=bool(info.get("pauses")),
+        history=parse_history_turns(info.get("history")),
+        max_frames=max_frames,
+        x_tts=x_tts,
+    )

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,9 +22,11 @@ from vllm.transformers_utils.repo_utils import try_to_load_from_cache
 
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.zonos3_small.codec_layers import (
+    CODEBOOK_DIMENSION,
     CODEC_ATTENTION_BACKENDS,
     CONVNEXT_KERNEL_SIZE,
     ISTFT_FFT_SIZES,
+    ISTFT_HEAD_WIDTH,
     ISTFT_HOP_SAMPLES,
     ISTFT_MIXER_KERNEL_SIZE,
     ConvNeXtBlock,
@@ -41,6 +44,7 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     DEFAULT_AUDIO_TOKENIZER_REPO,
     NUM_CODEBOOKS,
     SAMPLE_RATE_HZ,
+    SAMPLES_PER_FRAME,
 )
 from vllm_omni.platforms import current_omni_platform
 
@@ -53,7 +57,6 @@ BOUNDARY_HOLDBACK_FRAMES = 1
 EXTERNAL_RESAMPLE_RATIO = 735
 INTERNAL_RESAMPLE_RATIO = 736
 TO_EXTERNAL_KERNEL_TAPS = 770
-EXTERNAL_SAMPLES_PER_FRAME = 2940
 INTERNAL_SAMPLES_PER_FRAME = 2944
 
 LATENT_DIMENSION = 1024
@@ -176,22 +179,41 @@ def resolve_codec_directory(
 class SemanticResidualQuantizer(nn.Module):
     """One semantic codebook decoded through a ConvNeXt head plus nine residual codebooks."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        n_residual: int = RESIDUAL_CODEBOOK_COUNT,
+        codebook_size: int = CODEBOOK_SIZE,
+        codebook_dim: int = CODEBOOK_DIMENSION,
+        width: int = SEMANTIC_DIMENSION,
+        hidden: int = CONVNEXT_HIDDEN_DIMENSION,
+        depth: int = CONVNEXT_DEPTH,
+        latent_dim: int = LATENT_DIMENSION,
+        kernel: int = CONVNEXT_KERNEL_SIZE,
+    ) -> None:
         super().__init__()
-        self.semantic_quantizer = FactorizedVectorQuantizer(SEMANTIC_DIMENSION, CODEBOOK_SIZE)
+        self.semantic_quantizer = FactorizedVectorQuantizer(width, codebook_size, codebook_dim)
         self.residual_quantizers = nn.ModuleList(
-            FactorizedVectorQuantizer(LATENT_DIMENSION, CODEBOOK_SIZE) for _ in range(RESIDUAL_CODEBOOK_COUNT)
+            FactorizedVectorQuantizer(latent_dim, codebook_size, codebook_dim) for _ in range(n_residual)
         )
         self.semantic_head = nn.Sequential(
-            *(ConvNeXtBlock(SEMANTIC_DIMENSION, CONVNEXT_HIDDEN_DIMENSION) for _ in range(CONVNEXT_DEPTH)),
-            nn.Conv1d(SEMANTIC_DIMENSION, LATENT_DIMENSION, 1),
+            *(ConvNeXtBlock(width, hidden, kernel) for _ in range(depth)),
+            nn.Conv1d(width, latent_dim, 1),
         )
 
-    def decode(self, codes: torch.Tensor) -> torch.Tensor:
+    def decode(
+        self,
+        codes: torch.Tensor,
+        history: torch.Tensor | None = None,
+        slot_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Map ``(B, 10, T)`` codes to ``(B, 1024, T)`` acoustic latent."""
-        latent = self.semantic_head[-1](
-            convnext_stack(self.semantic_head[:-1], self.semantic_quantizer.decode(codes[:, 0])).transpose(1, 2)
-        )
+        sem = self.semantic_quantizer.decode(codes[:, 0])
+        blocks = self.semantic_head[:-1]
+        if history is None:
+            sem = convnext_stack(blocks, sem).transpose(1, 2)
+        else:
+            sem = _stream_convnext(blocks, sem, history, slot_ids)
+        latent = self.semantic_head[-1](sem)
         for codebook_index, residual_quantizer in enumerate(self.residual_quantizers):
             latent = latent + residual_quantizer.decode(codes[:, codebook_index + 1])
         return latent
@@ -207,72 +229,54 @@ class SemanticResidualQuantizer(nn.Module):
         return torch.stack(residual_codes, dim=1)
 
 
-def _convnext_step(
-    block: ConvNeXtBlock,
+def _stream_convnext(
+    blocks: nn.ModuleList | nn.Sequential,
     x: torch.Tensor,
     history: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run causal ``ConvNeXtBlock`` on ``x (B, C, T)`` with ``history (B, C, K-1)`` -> ``(out, new_history)``."""
-    pad = CONVNEXT_KERNEL_SIZE - 1
-    full = torch.cat((history.to(x.dtype), x), dim=-1)
-    conv_out = F.conv1d(full, block.dwconv.weight, block.dwconv.bias, groups=block.dwconv.groups)
-    out = block.add_pointwise(x, conv_out)
-    new_hist = full[..., -pad:].detach()
-    return out, new_hist
+    slot_ids: torch.Tensor | None,
+) -> torch.Tensor:
+    for block, cache in zip(blocks, history, strict=True):
+        prev = cache if slot_ids is None else cache.index_select(0, slot_ids)
+        full = torch.cat((prev.to(x.dtype), x), dim=-1)
+        conv = block.dwconv
+        x = block.add_pointwise(x, F.conv1d(full, conv.weight, conv.bias, groups=conv.groups))
+        tail = full[..., -cache.shape[-1] :].detach()
+        if slot_ids is None:
+            cache.copy_(tail)
+        else:
+            cache.index_copy_(0, slot_ids, tail)
+    return x
 
 
-class _StreamKVPool:
-    """Preallocated slot pool for batched ring-buffer streaming ZAC-1 decoding."""
-
-    def __init__(
-        self,
-        decoder: Zonos3CodecDecoder,
-        max_slots: int,
-        device: torch.device,
-        compute_dtype: torch.dtype,
-    ) -> None:
-        self.max_slots = max_slots
-        self.scratch_slot = max_slots
-        total_slots = max_slots + 1
+class _StreamBuffers:
+    def __init__(self, decoder: Zonos3CodecDecoder, slots: int, device: torch.device, dtype: torch.dtype) -> None:
         pad = CONVNEXT_KERNEL_SIZE - 1
-        self.sem_hist = torch.zeros(
-            CONVNEXT_DEPTH, total_slots, SEMANTIC_DIMENSION, pad, device=device, dtype=torch.float32
-        )
-        self.head_hist = torch.zeros(
-            len(decoder.head.blocks), total_slots, 768, pad, device=device, dtype=compute_dtype
-        )
+        self.sem_hist = torch.zeros(CONVNEXT_DEPTH, slots, SEMANTIC_DIMENSION, pad, device=device, dtype=torch.float32)
+        self.head_hist = torch.zeros(len(decoder.head.blocks), slots, ISTFT_HEAD_WIDTH, pad, device=device, dtype=dtype)
         self.stage_k: list[torch.Tensor] = []
         self.stage_v: list[torch.Tensor] = []
         self.slot_pos: list[torch.Tensor] = []
         for stage in decoder.transformer_stages:
             spec = stage.spec
             hd = spec.model_dimension // spec.head_count
-            self.stage_k.append(
-                torch.zeros(
-                    spec.layer_count,
-                    total_slots,
-                    spec.head_count,
-                    spec.context_frames,
-                    hd,
-                    device=device,
-                    dtype=compute_dtype,
-                )
-            )
-            self.stage_v.append(
-                torch.zeros(
-                    spec.layer_count,
-                    total_slots,
-                    spec.head_count,
-                    spec.context_frames,
-                    hd,
-                    device=device,
-                    dtype=compute_dtype,
-                )
-            )
+            shape = (spec.layer_count, slots, spec.head_count, spec.context_frames, hd)
+            self.stage_k.append(torch.zeros(shape, device=device, dtype=dtype))
+            self.stage_v.append(torch.zeros_like(self.stage_k[-1]))
             self.slot_pos.append(
-                torch.full((total_slots, spec.context_frames), _UNSET_SLOT_POS, device=device, dtype=torch.long)
+                torch.full((slots, spec.context_frames), _UNSET_SLOT_POS, device=device, dtype=torch.long)
             )
-        self.free_slots: list[int] = list(range(max_slots - 1, -1, -1))
+
+
+class _StreamKVPool(_StreamBuffers):
+    """Preallocated slot pool for batched ring-buffer streaming ZAC-1 decoding."""
+
+    def __init__(
+        self, decoder: Zonos3CodecDecoder, max_slots: int, device: torch.device, compute_dtype: torch.dtype
+    ) -> None:
+        super().__init__(decoder, max_slots + 1, device, compute_dtype)
+        self.max_slots = max_slots
+        self.scratch_slot = max_slots
+        self.free_slots = list(range(max_slots - 1, -1, -1))
 
     def acquire(self) -> int | None:
         if not self.free_slots:
@@ -289,15 +293,6 @@ class _StreamKVPool:
             self.free_slots.append(slot)
 
 
-@dataclass(kw_only=True)
-class _StreamGraph:
-    graph: torch.cuda.CUDAGraph
-    codes: torch.Tensor
-    slot_ids: torch.Tensor
-    lengths: torch.Tensor
-    hidden_states: torch.Tensor
-
-
 class Zonos3StreamState:
     """Per-request causal state for streaming ZAC-1 decoding (each frame passes the trunk once)."""
 
@@ -310,52 +305,17 @@ class Zonos3StreamState:
         slot_id: int = -1,
     ) -> None:
         self.slot_id = slot_id
-        self.sem_hist: list[torch.Tensor] = []
-        self.head_hist: list[torch.Tensor] = []
-        self.stage_k: list[torch.Tensor] = []
-        self.stage_v: list[torch.Tensor] = []
-        self.slot_pos: list[torch.Tensor] = []
-        if slot_id < 0:
-            pad = CONVNEXT_KERNEL_SIZE - 1
-            self.sem_hist = [
-                torch.zeros(1, SEMANTIC_DIMENSION, pad, device=device, dtype=torch.float32)
-                for _ in range(CONVNEXT_DEPTH)
-            ]
-            self.head_hist = [
-                torch.zeros(1, 768, pad, device=device, dtype=compute_dtype) for _ in range(len(decoder.head.blocks))
-            ]
-            for stage in decoder.transformer_stages:
-                spec = stage.spec
-                hd = spec.model_dimension // spec.head_count
-                self.stage_k.append(
-                    torch.zeros(
-                        spec.layer_count,
-                        1,
-                        spec.head_count,
-                        spec.context_frames,
-                        hd,
-                        device=device,
-                        dtype=compute_dtype,
-                    )
-                )
-                self.stage_v.append(
-                    torch.zeros(
-                        spec.layer_count,
-                        1,
-                        spec.head_count,
-                        spec.context_frames,
-                        hd,
-                        device=device,
-                        dtype=compute_dtype,
-                    )
-                )
-                self.slot_pos.append(
-                    torch.full((1, spec.context_frames), _UNSET_SLOT_POS, device=device, dtype=torch.long)
-                )
+        self.local_cache = _StreamBuffers(decoder, 1, device, compute_dtype) if slot_id < 0 else None
         self.spectra: list[torch.Tensor] = []
         self.spectra_first_head_frame = 0
         self.pushed_frames = 0
         self.emitted_samples = 0
+
+    def append_spectra(self, spectra: list[torch.Tensor], frames: int) -> None:
+        if self.spectra:
+            spectra = [torch.cat((old, cur), dim=-1) for old, cur in zip(self.spectra, spectra, strict=True)]
+        self.spectra = spectra
+        self.pushed_frames += frames
 
 
 @dataclass(kw_only=True)
@@ -363,6 +323,23 @@ class _CodecGraph:
     graph: torch.cuda.CUDAGraph
     codes: torch.Tensor
     hidden_states: torch.Tensor
+
+
+@dataclass(kw_only=True)
+class _StreamGraph(_CodecGraph):
+    slot_ids: torch.Tensor
+    lengths: torch.Tensor
+
+
+def _capture_graph(
+    run: Callable[[], torch.Tensor], pool: tuple[int, int] | None = None
+) -> tuple[torch.cuda.CUDAGraph, torch.Tensor]:
+    run()
+    current_omni_platform.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, pool=pool):
+        hidden = run()
+    return graph, hidden
 
 
 class Zonos3CodecDecoder(nn.Module):
@@ -471,11 +448,7 @@ class Zonos3CodecDecoder(nn.Module):
         if entry is None:
             static_codes = torch.zeros((batch, NUM_CODEBOOKS, bucket), dtype=torch.long, device=codes.device)
             static_codes[:, :, :frames].copy_(codes)
-            _ = self._run_trunk(static_codes)
-            current_omni_platform.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
-                static_out = self._run_trunk(static_codes)
+            g, static_out = _capture_graph(lambda: self._run_trunk(static_codes))
             entry = _CodecGraph(graph=g, codes=static_codes, hidden_states=static_out)
             self._graphs[key] = entry
         else:
@@ -490,88 +463,70 @@ class Zonos3CodecDecoder(nn.Module):
         """Decode ``(B, 10, T)`` codes -> ``(B, T * 2940)`` 44.1 kHz FP32 waveform."""
         codes = codes.to(device=self.to_external_kernel.device, dtype=torch.long)
         hidden = self._run_trunk_graphed(codes) if use_cuda_graph else self._run_trunk(codes)
-        internal_wav = self.head(hidden)
-        external_wav = sinc_resample(
-            internal_wav.float(),
+        return self._resample(self.head(hidden))
+
+    def _resample(self, internal: torch.Tensor) -> torch.Tensor:
+        external = sinc_resample(
+            internal.float(),
             self.to_external_kernel.float(),
             INTERNAL_RESAMPLE_RATIO,
             EXTERNAL_RESAMPLE_RATIO,
         )
-        if self.headroom_gain != 1.0:
-            external_wav = external_wav * self.headroom_gain
-        return external_wav
+        return external if self.headroom_gain == 1.0 else external * self.headroom_gain
 
-    def _run_streaming_trunk_pooled(
+    def _run_streaming_trunk(
         self,
         codes: torch.Tensor,
-        slot_ids: torch.Tensor,
-        lengths: torch.Tensor,
+        cache: _StreamBuffers,
+        lengths: torch.Tensor | int,
+        slot_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Batched ring-buffer trunk step on ``_StreamKVPool`` (static shapes, CUDA-graph safe)."""
-        pool = self._stream_pool
-        assert pool is not None
-        batch_size, _, t_frames = codes.shape
-        device = codes.device
-        compute_dtype = self._compute_dtype
-
-        sem = self.quantizer.semantic_quantizer.decode(codes[:, 0])
-        for idx, block in enumerate(self.quantizer.semantic_head[:-1]):
-            hist = pool.sem_hist[idx].index_select(0, slot_ids)
-            sem, new_hist = _convnext_step(block, sem, hist)
-            pool.sem_hist[idx].index_copy_(0, slot_ids, new_hist)
-        latent = self.quantizer.semantic_head[-1](sem)
-        for cb_idx, res_q in enumerate(self.quantizer.residual_quantizers):
-            latent = latent + res_q.decode(codes[:, cb_idx + 1])
-
-        hidden = latent.to(compute_dtype)
+        hidden = self.quantizer.decode(codes, cache.sem_hist, slot_ids).to(self._compute_dtype)
+        offsets = lengths[:, None] if isinstance(lengths, torch.Tensor) else lengths
         for s_idx, stage in enumerate(self.transformer_stages):
             x = stage.input_proj(hidden.transpose(1, 2))
-            scale = 1 << s_idx
-            t_s = t_frames * scale
-            stage_len = lengths * scale
             spec = stage.spec
             hd = spec.model_dimension // spec.head_count
             ctx = spec.context_frames
-            write_pos = stage_len[:, None] + torch.arange(t_s, device=device, dtype=torch.long)[None, :]
+            write_pos = offsets * (1 << s_idx) + torch.arange(x.shape[1], device=codes.device)[None, :]
             rot_cos, rot_sin = rotary_tables(write_pos.float(), hd)
             rot_cos = rot_cos.unsqueeze(1)
             rot_sin = rot_sin.unsqueeze(1)
             write_idx = write_pos % ctx
 
-            cur_pos = pool.slot_pos[s_idx].index_select(0, slot_ids)
+            positions = cache.slot_pos[s_idx]
+            cur_pos = positions if slot_ids is None else positions.index_select(0, slot_ids)
             cur_pos.scatter_(1, write_idx, write_pos)
-            pool.slot_pos[s_idx].index_copy_(0, slot_ids, cur_pos)
-
+            if slot_ids is not None:
+                positions.index_copy_(0, slot_ids, cur_pos)
             q_pos = write_pos[:, :, None]
             k_pos = cur_pos[:, None, :]
             allowed = (k_pos <= q_pos) & (k_pos > q_pos - ctx) & (k_pos >= 0)
-            attn_mask = torch.where(allowed, 0.0, float("-inf")).to(compute_dtype)[:, None, :, :]
+            attn_mask = torch.where(allowed, 0.0, float("-inf")).to(self._compute_dtype)[:, None, :, :]
 
-            slot_idx_2d = slot_ids[:, None]
-            stage_k = pool.stage_k[s_idx]
-            stage_v = pool.stage_v[s_idx]
             for l_idx, layer in enumerate(stage.layers):
                 q, k, v = layer.rotated_qkv(x, rot_cos, rot_sin)
-                layer_k = stage_k[l_idx]
-                layer_v = stage_v[l_idx]
-                layer_k[slot_idx_2d, :, write_idx] = k.transpose(1, 2)
-                layer_v[slot_idx_2d, :, write_idx] = v.transpose(1, 2)
-                k_cache = layer_k.index_select(0, slot_ids)
-                v_cache = layer_v.index_select(0, slot_ids)
+                k_cache = cache.stage_k[s_idx][l_idx]
+                v_cache = cache.stage_v[s_idx][l_idx]
+                if slot_ids is None:
+                    indices = write_idx[:, None, :, None].expand_as(k)
+                    k_cache.scatter_(2, indices, k)
+                    v_cache.scatter_(2, indices, v)
+                else:
+                    k_cache[slot_ids[:, None], :, write_idx] = k.transpose(1, 2)
+                    v_cache[slot_ids[:, None], :, write_idx] = v.transpose(1, 2)
+                    k_cache = k_cache.index_select(0, slot_ids)
+                    v_cache = v_cache.index_select(0, slot_ids)
                 with sdpa_kernel(CODEC_ATTENTION_BACKENDS):
                     attn_out = F.scaled_dot_product_attention(q, k_cache, v_cache, attn_mask=attn_mask)
-                x = layer.add_attention(x, attn_out.transpose(1, 2).reshape(batch_size, t_s, spec.model_dimension))
+                x = layer.add_attention(x, attn_out.transpose(1, 2).reshape_as(x))
             if stage.output_proj is not None:
                 x = stage.output_proj(x)
             hidden = x.transpose(1, 2).contiguous()
             if s_idx < len(self.transformer_stages) - 1:
                 hidden = patch_up(hidden, STAGE_PATCH_SIZE)
 
-        for idx, block in enumerate(self.head.blocks):
-            hist = pool.head_hist[idx].index_select(0, slot_ids)
-            hidden, new_hist = _convnext_step(block, hidden, hist)
-            pool.head_hist[idx].index_copy_(0, slot_ids, new_hist)
-        return hidden
+        return _stream_convnext(self.head.blocks, hidden, cache.head_hist, slot_ids)
 
     def _run_streaming_trunk_pooled_graphed(
         self,
@@ -589,7 +544,7 @@ class Zonos3CodecDecoder(nn.Module):
             or t_frames not in STREAM_GRAPH_CHUNK_SIZES
             or batch_size > STREAM_GRAPH_BATCH_SIZES[-1]
         ):
-            return self._run_streaming_trunk_pooled(codes, slot_ids, lengths)
+            return self._run_streaming_trunk(codes, pool, lengths, slot_ids)
 
         b_bucket = next(b for b in STREAM_GRAPH_BATCH_SIZES if b >= batch_size)
         key = (b_bucket, t_frames)
@@ -600,11 +555,10 @@ class Zonos3CodecDecoder(nn.Module):
             static_codes = torch.zeros((b_bucket, NUM_CODEBOOKS, t_frames), dtype=torch.long, device=device)
             static_slots = torch.full((b_bucket,), pool.scratch_slot, dtype=torch.long, device=device)
             static_lengths = torch.zeros((b_bucket,), dtype=torch.long, device=device)
-            _ = self._run_streaming_trunk_pooled(static_codes, static_slots, static_lengths)
-            current_omni_platform.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=self._stream_graph_pool):
-                static_out = self._run_streaming_trunk_pooled(static_codes, static_slots, static_lengths)
+            g, static_out = _capture_graph(
+                lambda: self._run_streaming_trunk(static_codes, pool, static_lengths, static_slots),
+                self._stream_graph_pool,
+            )
             entry = _StreamGraph(
                 graph=g,
                 codes=static_codes,
@@ -624,76 +578,6 @@ class Zonos3CodecDecoder(nn.Module):
         entry.graph.replay()
         return entry.hidden_states[:batch_size]
 
-    def _run_streaming_trunk_local(self, state: Zonos3StreamState, codes: torch.Tensor) -> torch.Tensor:
-        """Single-stream ring-buffer trunk fallback (CPU or unpooled state)."""
-        device = codes.device
-        compute_dtype = self._compute_dtype
-        t_frames = codes.shape[-1]
-
-        sem = self.quantizer.semantic_quantizer.decode(codes[:, 0])
-        for idx, block in enumerate(self.quantizer.semantic_head[:-1]):
-            sem, state.sem_hist[idx] = _convnext_step(block, sem, state.sem_hist[idx])
-        latent = self.quantizer.semantic_head[-1](sem)
-        for cb_idx, res_q in enumerate(self.quantizer.residual_quantizers):
-            latent = latent + res_q.decode(codes[:, cb_idx + 1])
-
-        hidden = latent.to(compute_dtype)
-        for s_idx, stage in enumerate(self.transformer_stages):
-            x = stage.input_proj(hidden.transpose(1, 2))
-            scale = 1 << s_idx
-            t_s = t_frames * scale
-            stage_len = state.pushed_frames * scale
-            spec = stage.spec
-            hd = spec.model_dimension // spec.head_count
-            ctx = spec.context_frames
-            write_pos = torch.arange(stage_len, stage_len + t_s, device=device, dtype=torch.long)[None, :]
-            rot_cos, rot_sin = rotary_tables(write_pos.float(), hd)
-            rot_cos = rot_cos.unsqueeze(1)
-            rot_sin = rot_sin.unsqueeze(1)
-            write_idx = write_pos % ctx
-
-            cur_pos = state.slot_pos[s_idx]
-            cur_pos.scatter_(1, write_idx, write_pos)
-            q_pos = write_pos[:, :, None]
-            k_pos = cur_pos[:, None, :]
-            allowed = (k_pos <= q_pos) & (k_pos > q_pos - ctx) & (k_pos >= 0)
-            attn_mask = torch.where(allowed, 0.0, float("-inf")).to(compute_dtype)[:, None, :, :]
-
-            idx_4d = write_idx[:, None, :, None].expand(1, spec.head_count, t_s, hd)
-            stage_k = state.stage_k[s_idx]
-            stage_v = state.stage_v[s_idx]
-            for l_idx, layer in enumerate(stage.layers):
-                q, k, v = layer.rotated_qkv(x, rot_cos, rot_sin)
-                stage_k[l_idx].scatter_(2, idx_4d, k)
-                stage_v[l_idx].scatter_(2, idx_4d, v)
-                with sdpa_kernel(CODEC_ATTENTION_BACKENDS):
-                    attn_out = F.scaled_dot_product_attention(q, stage_k[l_idx], stage_v[l_idx], attn_mask=attn_mask)
-                x = layer.add_attention(x, attn_out.transpose(1, 2).reshape(1, t_s, spec.model_dimension))
-            if stage.output_proj is not None:
-                x = stage.output_proj(x)
-            hidden = x.transpose(1, 2).contiguous()
-            if s_idx < len(self.transformer_stages) - 1:
-                hidden = patch_up(hidden, STAGE_PATCH_SIZE)
-
-        for idx, block in enumerate(self.head.blocks):
-            hidden, state.head_hist[idx] = _convnext_step(block, hidden, state.head_hist[idx])
-        return hidden
-
-    def _append_spectra_only(
-        self,
-        state: Zonos3StreamState,
-        new_specs: list[torch.Tensor] | None,
-        new_frames: int,
-    ) -> None:
-        if new_specs is not None and new_frames > 0:
-            if not state.spectra:
-                state.spectra = new_specs
-            else:
-                state.spectra = [
-                    torch.cat((old, cur), dim=-1) for old, cur in zip(state.spectra, new_specs, strict=True)
-                ]
-            state.pushed_frames += new_frames
-
     def _finalize_emit_batch(
         self,
         pending: list[tuple[int, Zonos3StreamState, int]],
@@ -712,14 +596,7 @@ class Zonos3CodecDecoder(nn.Module):
                 num_bands = len(group[0][1].spectra)
                 batch_specs = [torch.cat([entry[1].spectra[b] for entry in group], dim=0) for b in range(num_bands)]
             internal = self.head.synthesize(batch_specs, total_head_frames * ISTFT_HOP_SAMPLES)
-            external = sinc_resample(
-                internal.float(),
-                self.to_external_kernel.float(),
-                INTERNAL_RESAMPLE_RATIO,
-                EXTERNAL_RESAMPLE_RATIO,
-            )
-            if self.headroom_gain != 1.0:
-                external = external * self.headroom_gain
+            external = self._resample(internal)
 
             for local_idx, (orig_idx, state, target_samples) in enumerate(group):
                 offset_samples = (state.spectra_first_head_frame // HEAD_FRAMES_PER_BLOCK) * EXTERNAL_RESAMPLE_RATIO
@@ -747,7 +624,7 @@ class Zonos3CodecDecoder(nn.Module):
 
         def _queue_emit(orig_idx: int, state: Zonos3StreamState, finished: bool) -> None:
             stable_frames = state.pushed_frames if finished else max(0, state.pushed_frames - BOUNDARY_HOLDBACK_FRAMES)
-            target_samples = stable_frames * EXTERNAL_SAMPLES_PER_FRAME
+            target_samples = stable_frames * SAMPLES_PER_FRAME
             if target_samples <= state.emitted_samples or not state.spectra:
                 results[orig_idx] = torch.zeros((0,), dtype=torch.float32, device=device)
             else:
@@ -762,9 +639,10 @@ class Zonos3CodecDecoder(nn.Module):
                 pooled_groups.setdefault(t_new, []).append(idx)
             else:
                 codes = new_codes.to(device=device, dtype=torch.long)
-                hidden = self._run_streaming_trunk_local(state, codes)
+                assert state.local_cache is not None
+                hidden = self._run_streaming_trunk(codes, state.local_cache, state.pushed_frames)
                 new_specs = self.head.spectra(hidden.transpose(1, 2).contiguous())
-                self._append_spectra_only(state, new_specs, t_new)
+                state.append_spectra(new_specs, t_new)
                 _queue_emit(idx, state, finished)
 
         for t_new, group_indices in pooled_groups.items():
@@ -779,7 +657,7 @@ class Zonos3CodecDecoder(nn.Module):
             for local_idx, orig_idx in enumerate(group_indices):
                 state, _, finished = items[orig_idx]
                 item_specs = [s[local_idx : local_idx + 1] for s in specs_batch]
-                self._append_spectra_only(state, item_specs, t_new)
+                state.append_spectra(item_specs, t_new)
                 _queue_emit(orig_idx, state, finished)
 
         if pending_emit:

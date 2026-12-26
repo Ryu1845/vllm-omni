@@ -10,14 +10,12 @@ import torch
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import (
-    get_ep_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -27,7 +25,6 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedD
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import is_pp_missing_parameter
-from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionType
 
 from vllm_omni.model_executor.models.haru.router import BiasedLogitsTopKRouter
@@ -37,6 +34,7 @@ from vllm_omni.model_executor.models.zonos3_small.attnres import (
     qk_norm_rope,
 )
 from vllm_omni.model_executor.models.zonos3_small.refcomp import rope_table
+from vllm_omni.quantization.flashinfer_moe import build_fused_moe
 from vllm_omni.transformers_utils.configs.zonos3_small import Zonos3SmallConfig
 
 
@@ -193,29 +191,9 @@ class Zonos3LatentMoE(nn.Module):
             mlp=self,
             eplb_state=EplbLayerState() if enable_eplb else None,
         )
-        # vLLM's online nvfp4_per_token backend needs Blackwell. On Hopper
-        # Zonos quantizes only expert weights and keeps activations in BF16.
-        self.experts: nn.Module
-        if vllm_config.model_config.quantization == "nvfp4_per_token" and current_platform.is_device_capability(90):
-            from vllm_omni.model_executor.models.zonos3_small.nvfp4_moe import FlashInferNvfp4Experts
-
-            if get_tensor_model_parallel_world_size() != 1 or get_ep_group().world_size != 1 or enable_eplb:
-                raise ValueError("Zonos3 NVFP4 on Hopper requires TP=EP=1 and EPLB disabled.")
-            if vllm_config.model_config.dtype != torch.bfloat16:
-                raise ValueError("Zonos3 NVFP4 on Hopper requires BF16 activations.")
-            self.experts = FlashInferNvfp4Experts(config, router, vllm_config.scheduler_config.max_num_batched_tokens)
-        else:
-            self.experts = FusedMoEFactory(
-                num_experts=config.num_experts,
-                top_k=config.num_experts_per_tok,
-                hidden_size=config.moe_latent_size,
-                intermediate_size=config.moe_intermediate_size,
-                router=router,
-                router_logits_dtype=torch.float32,
-                quant_config=quant_config,
-                prefix=f"{prefix}.experts",
-                enable_eplb=enable_eplb,
-            )
+        self.experts = build_fused_moe(
+            vllm_config, router, self.latent_size, config.moe_intermediate_size, prefix=f"{prefix}.experts"
+        )
 
     def forward(self, hidden_states: torch.Tensor, rstd: torch.Tensor | None = None) -> torch.Tensor:
         raw, _ = self.fc1_router_proj(hidden_states)

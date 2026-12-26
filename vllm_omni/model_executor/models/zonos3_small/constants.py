@@ -31,7 +31,6 @@ SPECIAL_TOKENS: dict[str, int] = {
     **{f"pause:{k}": 41011 + k for k in range(1, 11)},
     "pauses": 41022,
 }
-ID_TO_SPECIAL: dict[int, str] = {v: k for k, v in SPECIAL_TOKENS.items()}
 
 SYSTEM_TOKEN_ID = SPECIAL_TOKENS["system"]
 USER_TOKEN_ID = SPECIAL_TOKENS["user"]
@@ -41,11 +40,6 @@ AUDIO_TOKEN_ID = SPECIAL_TOKENS["audio"]
 TTS_TOKEN_ID = SPECIAL_TOKENS["tts"]
 ASR_TOKEN_ID = SPECIAL_TOKENS["asr"]
 GENERATE_TOKEN_ID = SPECIAL_TOKENS["generate"]
-CAPTION_TOKEN_ID = SPECIAL_TOKENS["caption"]
-CHAT_TOKEN_ID = SPECIAL_TOKENS["chat"]
-STREAM_TOKEN_ID = SPECIAL_TOKENS["stream"]
-MORE_TOKEN_ID = SPECIAL_TOKENS["more"]
-EOT_TOKEN_ID = SPECIAL_TOKENS["eot"]
 PAUSES_TOKEN_ID = SPECIAL_TOKENS["pauses"]
 
 CONTEXT_AUDIO_TOKEN_ID = 41087
@@ -75,27 +69,12 @@ PAUSE_EDGES: tuple[float, ...] = (0.35, 0.5, 0.65, 0.85, 1.15, 1.5, 2.0, 2.8, 3.
 TRANSLATE_INSTRUCTION = "Translate the speech into {language}."
 
 
+def audio_frames(num_samples: int) -> int:
+    """Number of codec frames for a mono 44.1 kHz clip, including its padded tail."""
+    return max(1, -(-num_samples // SAMPLES_PER_FRAME))
+
+
 def pause_bucket(seconds: float) -> int | None:
     """Map a silence duration in seconds to pause bucket 1..10, or None under the smallest edge."""
     k = bisect.bisect_right(PAUSE_EDGES, float(seconds) + 1e-9)
     return k or None
-
-
-def pause_surface(bucket: int) -> str:
-    """Return the typed form of pause bucket ``k``."""
-    return f"[pause:{PAUSE_EDGES[bucket - 1]:g}]"
-
-
-def special_surface(model_id: int) -> str | None:
-    """Typed surface of a chat special that may appear in generated text, or None."""
-    name = ID_TO_SPECIAL.get(int(model_id))
-    if name is None:
-        return None
-    kind, _, k = name.partition(":")
-    if kind == "speaker":
-        return f"[speaker:{k}]"
-    if kind == "backchannel":
-        return f"[backchannel:speaker:{k}]"
-    if kind == "pause":
-        return pause_surface(int(k))
-    return None

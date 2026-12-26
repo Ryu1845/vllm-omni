@@ -25,22 +25,7 @@ stages:
     compilation_config:
       cudagraph_mode: FULL_AND_PIECEWISE
       max_cudagraph_capture_size: 4096
-      cudagraph_capture_sizes:
-        - 1
-        - 2
-        - 4
-        - 8
-        - 16
-        - 24
-        - 32
-        - 48
-        - 64
-        - 128
-        - 256
-        - 512
-        - 1024
-        - 2048
-        - 4096
+      cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64, 128, 256, 512, 1024, 2048, 4096]
     output_connectors:
       to_stage_1: connector_of_shared_memory
     default_sampling_params:

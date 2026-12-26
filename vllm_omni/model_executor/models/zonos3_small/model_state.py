@@ -10,7 +10,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-from vllm.logger import init_logger
 from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
@@ -30,29 +29,22 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     TEXT_PAD_TOKEN_ID,
 )
 from vllm_omni.model_executor.models.zonos3_small.prompt import (
+    MASK_NAMES,
     ChatTurn,
     CtxSeg,
     Mode,
-    Reference,
     Rows,
     Zonos3TextTokenizer,
     build_asr_prompt,
     build_chat_prompt,
-    build_generate_prompt,
-    build_raw_audio_prompt,
     build_rows,
+    build_speech_prompt,
     build_translate_prompt,
-    build_tts_prompt,
-    parse_history_turns,
 )
 from vllm_omni.model_executor.models.zonos3_small.sampling import build_prefix_force_table
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker_v2.warmup import is_warmup_request
-
-logger = init_logger(__name__)
-
-_TEXT_MASK_TO_ID: dict[str, int] = {"PLAIN": 0, "TRANSCRIPT": 1, "RAW": 2}
 
 
 class Zonos3OutputSnapshot(PackedOutputSnapshot):
@@ -79,14 +71,9 @@ class Zonos3OutputSnapshot(PackedOutputSnapshot):
 
 @dataclass
 class _RequestTrack:
-    req_id: str
-    slot: int
     mode: Mode
-    prompt_len: int
-    text_mask_id: int = 0
-    stop_token_id: int = END_TOKEN_ID
-    max_text_tokens: int = 1024
-    prompt_rows: Rows | None = None
+    text_mask_id: int
+    prompt_rows: Rows
     override_embeds: torch.Tensor | None = None
     unfiltered_sampling: bool = True
 
@@ -142,7 +129,8 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
             return codes
         wav = info.get(wav_key)
         if isinstance(wav, torch.Tensor):
-            sr = int(info.get(sr_key, SAMPLE_RATE_HZ)) if isinstance(info.get(sr_key), (int, float)) else SAMPLE_RATE_HZ
+            sample_rate = info.get(sr_key)
+            sr = int(sample_rate) if isinstance(sample_rate, (int, float)) else SAMPLE_RATE_HZ
             if for_context:
                 return self.model.encode_context_waveform(wav, sr)
             return self.model.encode_audio_waveform(wav, sr)
@@ -189,9 +177,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
                 override_parts.append(emb)
 
         override_embeds = torch.cat(override_parts, dim=0) if override_parts else None
-        is_audio_reply = (
-            len(prompt_ids) >= 2 and prompt_ids[-2] == ASSISTANT_TOKEN_ID and prompt_ids[-1] == AUDIO_TOKEN_ID
-        )
+        is_audio_reply = prompt_ids[-2:] == [ASSISTANT_TOKEN_ID, AUDIO_TOKEN_ID]
         mode = Mode.AUDIO if is_audio_reply else Mode.TEXT
         if len(prompt_ids) >= 2 and prompt_ids[0] == SYSTEM_TOKEN_ID:
             mask_name = "TRANSCRIPT" if prompt_ids[1] == ASR_TOKEN_ID else "PLAIN"
@@ -214,26 +200,17 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
 
         tok = self._get_tokenizer()
         text = str(info.get("text", ""))
-        is_continue = task == "continue"
-        ref_codes = self._resolve_audio_codes(
-            info, "ref_codes", "ref_audio_wav", "ref_audio_sr", for_context=not is_continue
-        )
-        audio_codes = (
-            self._resolve_audio_codes(info, "audio_codes", "audio_wav", "audio_sr", for_context=not is_continue)
-            or ref_codes
-        )
-        max_frames_val = info.get("max_frames")
-        max_frames = int(max_frames_val) if isinstance(max_frames_val, (int, float)) else None
+        audio_codes = None
+        if task in ("continue", "asr", "translate", "chat", "caption"):
+            audio_codes = self._resolve_audio_codes(
+                info, "audio_codes", "audio_wav", "audio_sr", for_context=task != "continue"
+            )
+        if audio_codes is None and task != "generate":
+            audio_codes = self._resolve_audio_codes(
+                info, "ref_codes", "ref_audio_wav", "ref_audio_sr", for_context=task != "continue"
+            )
         x_user = self.model.config.refcomp_x_user
-        x_tts = self.model.config.refcomp_x_tts
-
-        if task == "generate":
-            task_prompt = build_generate_prompt(tok, text, max_frames=max_frames or 300)
-        elif task == "continue":
-            if audio_codes is None:
-                raise ValueError("task='continue' requires ref_audio_wav or ref_codes")
-            task_prompt = build_raw_audio_prompt(audio_codes, max_frames=max_frames or 300)
-        elif task == "asr":
+        if task == "asr":
             if audio_codes is None:
                 raise ValueError("task='asr' requires audio_wav or audio_codes")
             instr = info.get("instructions")
@@ -271,23 +248,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
                 x_user=x_user,
             )
         else:
-            voices: list[Reference] = []
-            if ref_codes is not None:
-                ref_text = info.get("ref_text")
-                voices.append(Reference(codes=ref_codes, transcript=str(ref_text) if ref_text else None))
-            instructions = info.get("instructions")
-            pauses = bool(info.get("pauses", False))
-            history = parse_history_turns(info.get("history"))
-            task_prompt = build_tts_prompt(
-                tok,
-                text,
-                voices=voices,
-                instructions=instructions if isinstance(instructions, (str, list)) else None,
-                pauses=pauses,
-                history=history,
-                max_frames=max_frames,
-                x_tts=x_tts,
-            )
+            task_prompt = build_speech_prompt(tok, info, audio_codes, x_tts=self.model.config.refcomp_x_tts)
 
         rows = build_rows(task_prompt.ops)
         override_embeds: torch.Tensor | None = None
@@ -309,29 +270,27 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         req_id = str(new_req_data.req_id)
         prompt_ids = list(new_req_data.prompt_token_ids or [])
         params = new_req_data.sampling_params
-        max_tokens = int(getattr(params, "max_tokens", 1024) or 1024) if params else 1024
+        max_tokens = int(getattr(params, "max_tokens", 1024) or 1024)
         info = self._request_info(req_index) if not is_warmup_request(req_id) else {}
         rows, mode, max_steps, mask_name, stop_id, override_embeds, prefix_codes = self._build_request_rows(
             req_id, prompt_ids, info, max_tokens, mm_features=getattr(new_req_data, "mm_features", None)
         )
         self._tracks_by_slot[req_index] = _RequestTrack(
-            req_id=req_id,
-            slot=req_index,
             mode=mode,
-            prompt_len=int(rows.tokens.shape[0]),
-            text_mask_id=_TEXT_MASK_TO_ID.get(mask_name, 0),
-            stop_token_id=stop_id,
-            max_text_tokens=max_steps,
+            text_mask_id=MASK_NAMES.index(mask_name),
             prompt_rows=rows,
             override_embeds=override_embeds,
         )
 
-        params = new_req_data.sampling_params
-        temperature = float(info.get("temperature", getattr(params, "temperature", 1.0) if params else 1.0))
-        top_k = int(info.get("top_k", getattr(params, "top_k", -1) if params else -1))
-        top_p = float(info.get("top_p", getattr(params, "top_p", 1.0) if params else 1.0))
-        raw_seed = info.get("seed", getattr(params, "seed", None) if params else None)
-        seed = int(raw_seed) if raw_seed is not None else secrets.randbits(31)
+        def sampling_value(name: str, default: float) -> float:
+            value = info.get(name)
+            return value if isinstance(value, (int, float)) else getattr(params, name, default)
+
+        temperature = sampling_value("temperature", 1.0)
+        top_k = int(sampling_value("top_k", -1))
+        top_p = sampling_value("top_p", 1.0)
+        raw_seed = info.get("seed", getattr(params, "seed", None))
+        seed = int(raw_seed) if isinstance(raw_seed, (int, float, str)) else secrets.randbits(31)
         self._tracks_by_slot[req_index].unfiltered_sampling = (top_k <= 0) and (top_p >= 1.0)
 
         buf = self.step_buffers
@@ -347,7 +306,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         buf.slot_rows[req_index, :NUM_CODEBOOKS] = AUDIO_PAD_TOKEN_ID
         buf.slot_rows[req_index, NUM_CODEBOOKS] = TEXT_PAD_TOKEN_ID
         if prefix_codes is not None and prefix_codes.shape[0] > 0:
-            buf.slot_prefix_force[req_index].copy_(build_prefix_force_table(prefix_codes).to(self.device))
+            buf.slot_prefix_force[req_index].copy_(build_prefix_force_table(prefix_codes))
             buf.slot_has_prefix[req_index] = True
         else:
             buf.slot_prefix_force[req_index].fill_(-1)
@@ -416,9 +375,9 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
                 continue
 
             cpu_tok_slots[start : start + count].fill_(slot)
-            is_prefill_chunk = done < track.prompt_len
-            if is_prefill_chunk and track.prompt_rows is not None:
-                end = min(done + count, track.prompt_len)
+            prompt_len = len(track.prompt_rows.tokens)
+            if done < prompt_len:
+                end = min(done + count, prompt_len)
                 n_copy = end - done
                 cpu_tok_from[start : start + n_copy].fill_(False)
                 buf.token_rows[start : start + n_copy].copy_(
@@ -439,7 +398,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
                             buf.override_mask[dst_lo:dst_hi].fill_(True)
                         emb_offset += seg.rows
 
-            will_sample = done + count >= track.prompt_len
+            will_sample = done + count >= prompt_len
             valid_flags.append(will_sample)
             if will_sample:
                 if track.mode is Mode.AUDIO:

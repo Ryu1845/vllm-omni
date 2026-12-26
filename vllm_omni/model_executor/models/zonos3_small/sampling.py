@@ -21,34 +21,27 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
 def _fused_softcap_gumbel_max_kernel(
     logits_ptr,
     mask_ptr,
-    allow_eoa_ptr,
     temp_ptr,
     seed_ptr,
     step_ptr,
     out_ptr,
     stride_logits_row,
-    stride_mask_row,
     vocab_size,
     cap,
     AUDIO_PAD_ID: tl.constexpr,
     AUDIO_EOS_ID: tl.constexpr,
-    IS_AUDIO: tl.constexpr,
     NUM_CB: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
     row = tl.program_id(0)
-    if IS_AUDIO:
-        req_idx = row // NUM_CB
-        cb_idx = row - req_idx * NUM_CB
-        allow_eoa = tl.load(allow_eoa_ptr + row) != 0
-    else:
-        req_idx = row
-        cb_idx = 0
-        allow_eoa = True
+    req_idx = row // NUM_CB
+    cb_idx = row - req_idx * NUM_CB
+    if NUM_CB > 1:
+        allow_eoa = tl.load(mask_ptr + row) != 0
 
     temp = tl.load(temp_ptr + req_idx).to(tl.float32)
     greedy = temp <= 0.0
-    inv_temp = tl.where(greedy, 1.0, 1.0 / tl.where(greedy, 1.0, temp))
+    inv_temp = 1.0 / tl.where(greedy, 1.0, temp)
     seed = (tl.load(seed_ptr + req_idx) & 0x7FFFFFFF).to(tl.int32)
     step = (tl.load(step_ptr + req_idx) & 0x7FFFFFFF).to(tl.int32)
     base_hash = seed ^ (step * 668265261) ^ (cb_idx * 374761393)
@@ -65,10 +58,10 @@ def _fused_softcap_gumbel_max_kernel(
         e2z = tl.exp(2.0 * z)
         val = cap * (e2z - 1.0) / (e2z + 1.0)
 
-        if IS_AUDIO:
+        if NUM_CB > 1:
             valid = in_bounds & (offs != AUDIO_PAD_ID) & ((offs != AUDIO_EOS_ID) | allow_eoa)
         else:
-            allowed = tl.load(mask_ptr + row * stride_mask_row + offs, mask=in_bounds, other=0) != 0
+            allowed = tl.load(mask_ptr + row * vocab_size + offs, mask=in_bounds, other=0) != 0
             valid = in_bounds & allowed
 
         if not greedy:
@@ -91,7 +84,37 @@ def _fused_softcap_gumbel_max_kernel(
         best_val = tl.where(better, chunk_max, best_val)
         best_idx = tl.where(better, chunk_idx, best_idx)
 
-    tl.store(out_ptr + row, best_idx.to(tl.int64))
+    tl.store(out_ptr + row, best_idx)
+
+
+def _gumbel_max(
+    logits: torch.Tensor,
+    mask: torch.Tensor,
+    temperature: torch.Tensor,
+    seeds: torch.Tensor,
+    steps: torch.Tensor,
+    softcap: float,
+    num_codebooks: int = 1,
+) -> torch.Tensor:
+    rows, vocab = logits.shape
+    out = logits.new_empty(rows, dtype=torch.long)
+    _fused_softcap_gumbel_max_kernel[(rows,)](
+        logits,
+        mask.contiguous(),
+        temperature.contiguous(),
+        seeds.contiguous(),
+        steps.contiguous(),
+        out,
+        logits.stride(0),
+        vocab,
+        float(softcap),
+        AUDIO_PAD_ID=AUDIO_PAD_TOKEN_ID,
+        AUDIO_EOS_ID=AUDIO_EOS_TOKEN_ID,
+        NUM_CB=num_codebooks,
+        BLOCK_V=2048,
+        num_warps=8,
+    )
+    return out
 
 
 def softcap_logits(logits: torch.Tensor, cap: float = LOGIT_SOFTCAP) -> torch.Tensor:
@@ -122,35 +145,26 @@ def _sample_from_logits(
     uniform: torch.Tensor,
 ) -> torch.Tensor:
     """CUDA-graph-safe sampling from ``logits [M, V]`` (zero host sync / data-dependent branches)."""
-    m, vocab = logits.shape
-    if m == 0:
-        return torch.empty((0,), dtype=torch.long, device=logits.device)
-
+    vocab = logits.shape[-1]
     greedy = temperature <= 0.0
-    safe_temp = torch.where(greedy, torch.ones_like(temperature), temperature)
+    safe_temp = torch.where(greedy, 1.0, temperature)
     scaled = logits / safe_temp[:, None]
 
     sorted_logits, sorted_indices = torch.sort(scaled, dim=-1, descending=True)
-    ranks = torch.arange(vocab, device=logits.device, dtype=torch.long)[None, :]
-
-    effective_k = torch.where((top_k > 0) & (top_k < vocab), top_k, torch.full_like(top_k, vocab))
-    topk_remove = ranks >= effective_k[:, None]
-    sorted_logits = sorted_logits.masked_fill(topk_remove, float("-inf"))
+    ranks = torch.arange(vocab, device=logits.device)
+    effective_k = torch.where(top_k > 0, top_k, vocab)
+    sorted_logits.masked_fill_(ranks >= effective_k[:, None], float("-inf"))
 
     sorted_probs = torch.softmax(sorted_logits, dim=-1)
     cum_probs = torch.cumsum(sorted_probs, dim=-1)
-    effective_p = torch.where((top_p > 0.0) & (top_p < 1.0), top_p, torch.ones_like(top_p))
-    topp_remove = (cum_probs - sorted_probs) > effective_p[:, None]
-    topp_remove[:, 0] = False
-    sorted_logits = sorted_logits.masked_fill(topp_remove, float("-inf"))
+    effective_p = torch.where((top_p > 0.0) & (top_p < 1.0), top_p, 1.0)
+    sorted_logits.masked_fill_(cum_probs - sorted_probs > effective_p[:, None], float("-inf"))
 
     probs = torch.softmax(sorted_logits, dim=-1)
     cdf = torch.cumsum(probs, dim=-1)
-    picked_pos = torch.searchsorted(cdf, uniform[:, None].clamp(max=1.0 - 1e-7)).squeeze(-1).clamp(max=vocab - 1)
-    row_idx = torch.arange(m, device=logits.device)
-    sampled = sorted_indices[row_idx, picked_pos]
-    argmax_ids = sorted_indices[:, 0]
-    return torch.where(greedy, argmax_ids, sampled)
+    picked_pos = torch.searchsorted(cdf, uniform[:, None].clamp(max=1.0 - 1e-7)).clamp(max=vocab - 1)
+    sampled = sorted_indices.gather(1, picked_pos).squeeze(-1)
+    return torch.where(greedy, sorted_indices[:, 0], sampled)
 
 
 def sample_audio_rows(
@@ -183,42 +197,19 @@ def sample_audio_rows(
         bsz * NUM_CODEBOOKS, AUDIO_VOCAB_SIZE
     )
     if use_gumbel and raw_logits.is_cuda:
-        out = torch.empty((bsz * NUM_CODEBOOKS,), dtype=torch.int64, device=raw_logits.device)
-        dummy_mask = raw_logits.new_empty((1, 1), dtype=torch.bool)
-        _fused_softcap_gumbel_max_kernel[(bsz * NUM_CODEBOOKS,)](
-            raw_logits,
-            dummy_mask,
-            allow_eoa.reshape(-1).contiguous(),
-            temperature.contiguous(),
-            seeds.contiguous(),
-            step_counters.contiguous(),
-            out,
-            raw_logits.stride(0),
-            1,
-            AUDIO_VOCAB_SIZE,
-            float(softcap),
-            AUDIO_PAD_ID=AUDIO_PAD_TOKEN_ID,
-            AUDIO_EOS_ID=AUDIO_EOS_TOKEN_ID,
-            IS_AUDIO=True,
-            NUM_CB=NUM_CODEBOOKS,
-            BLOCK_V=2048,
-            num_warps=8,
+        sampled = _gumbel_max(raw_logits, allow_eoa, temperature, seeds, step_counters, softcap, NUM_CODEBOOKS)
+    else:
+        logits = softcap_logits(raw_logits, softcap)
+        logits[:, AUDIO_PAD_TOKEN_ID] = float("-inf")
+        logits[:, AUDIO_EOS_TOKEN_ID].masked_fill_(~allow_eoa.reshape(-1), float("-inf"))
+        sampled = _sample_from_logits(
+            logits,
+            temperature.repeat_interleave(NUM_CODEBOOKS),
+            top_k.repeat_interleave(NUM_CODEBOOKS),
+            top_p.repeat_interleave(NUM_CODEBOOKS),
+            _splitmix64_uniform(seeds, step_counters, NUM_CODEBOOKS).reshape(-1),
         )
-        sampled = out.view(bsz, NUM_CODEBOOKS)
-        return torch.where(force_codes >= 0, force_codes, sampled)
-
-    logits = softcap_logits(raw_logits.view(bsz, NUM_CODEBOOKS, AUDIO_VOCAB_SIZE), softcap)
-    logits[:, :, AUDIO_PAD_TOKEN_ID] = float("-inf")
-    eoa_col = logits[:, :, AUDIO_EOS_TOKEN_ID]
-    logits[:, :, AUDIO_EOS_TOKEN_ID] = torch.where(allow_eoa, eoa_col, torch.full_like(eoa_col, float("-inf")))
-
-    flat_logits = logits.reshape(bsz * NUM_CODEBOOKS, AUDIO_VOCAB_SIZE)
-    flat_temp = temperature[:, None].expand(bsz, NUM_CODEBOOKS).reshape(-1)
-    flat_topk = top_k[:, None].expand(bsz, NUM_CODEBOOKS).reshape(-1)
-    flat_topp = top_p[:, None].expand(bsz, NUM_CODEBOOKS).reshape(-1)
-    uniform = _splitmix64_uniform(seeds, step_counters, NUM_CODEBOOKS).reshape(-1)
-    sampled = _sample_from_logits(flat_logits, flat_temp, flat_topk, flat_topp, uniform).view(bsz, NUM_CODEBOOKS)
-    return torch.where(force_codes >= 0, force_codes, sampled)
+    return torch.where(force_codes >= 0, force_codes, sampled.view(bsz, NUM_CODEBOOKS))
 
 
 def sample_text_tokens(
@@ -241,29 +232,7 @@ def sample_text_tokens(
 
     raw_logits = torch.nn.functional.linear(hidden_states, text_head_weight)
     if use_gumbel and raw_logits.is_cuda:
-        out = torch.empty((bsz,), dtype=torch.int64, device=raw_logits.device)
-        dummy_eoa = raw_logits.new_empty((1,), dtype=torch.bool)
-        mask_c = allowed_mask.contiguous()
-        _fused_softcap_gumbel_max_kernel[(bsz,)](
-            raw_logits,
-            mask_c,
-            dummy_eoa,
-            temperature.contiguous(),
-            seeds.contiguous(),
-            step_counters.contiguous(),
-            out,
-            raw_logits.stride(0),
-            mask_c.stride(0),
-            raw_logits.shape[1],
-            float(softcap),
-            AUDIO_PAD_ID=AUDIO_PAD_TOKEN_ID,
-            AUDIO_EOS_ID=AUDIO_EOS_TOKEN_ID,
-            IS_AUDIO=False,
-            NUM_CB=1,
-            BLOCK_V=2048,
-            num_warps=8,
-        )
-        return out
+        return _gumbel_max(raw_logits, allowed_mask, temperature, seeds, step_counters, softcap)
 
     logits = softcap_logits(raw_logits, softcap)
     logits = logits.masked_fill(~allowed_mask, float("-inf"))
@@ -272,15 +241,14 @@ def sample_text_tokens(
 
 
 def build_prefix_force_table(prefix_codes: torch.Tensor) -> torch.Tensor:
-    """Build the ``(NUM_CODEBOOKS - 1, NUM_CODEBOOKS)`` forced-code table matching ``AudioSpan.controls``."""
-    table = torch.full((NUM_CODEBOOKS - 1, NUM_CODEBOOKS), -1, dtype=torch.int64)
-    f0 = int(prefix_codes.shape[0])
-    for step in range(NUM_CODEBOOKS - 1):
-        for c in range(NUM_CODEBOOKS):
-            frame = f0 + step - c
-            if 0 <= frame < f0:
-                table[step, c] = int(prefix_codes[frame, c].item())
-    return table
+    """Build the forced-code table for the staggered tail of a continuation prefix."""
+    cb = torch.arange(NUM_CODEBOOKS, device=prefix_codes.device)
+    n = prefix_codes.shape[0]
+    frames = n + cb[:-1, None] - cb
+    if n == 0:
+        return torch.full_like(frames, -1)
+    codes = prefix_codes[frames.clamp(0, n - 1), cb]
+    return torch.where((frames >= 0) & (frames < n), codes.long(), -1)
 
 
 def compute_audio_step_controls(

@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 
 import numpy as np
@@ -26,12 +25,13 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     REFCOMP_X_USER,
     SAMPLE_RATE_HZ,
     SAMPLES_PER_FRAME,
+    audio_frames,
 )
 
 
 def audio_context_rows(num_samples_44k: int, x: int = REFCOMP_X_USER) -> int:
     """Number of compressed ``refcomp`` context rows for a 44.1 kHz clip."""
-    num_frames = max(1, math.ceil(max(1, num_samples_44k) / SAMPLES_PER_FRAME))
+    num_frames = audio_frames(num_samples_44k)
     return -(-num_frames // x)
 
 

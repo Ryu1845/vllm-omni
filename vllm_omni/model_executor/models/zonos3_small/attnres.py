@@ -1,15 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # ruff: noqa: N803 - Triton constexpr parameters use kernel-style capitals.
-"""Block AttnRes (Attention over Residuals) fused Triton kernels and PyTorch fallback.
-
-Supports two execution paths:
-- Cached-logit path (``attnres_bank_store`` + ``attnres_mix_rms_norm(..., bank_logits=..., query_idx=...)``):
-  computes ``(rms_norm(x) · queries[q])`` once at each of the 12 block boundaries so the 97 mix sites
-  read each completed block only once (and chain launches with Hopper+ PDL).
-- Standalone path (``bank_logits=None``): computes block logits on the fly (used by unit tests and
-  callers without a preallocated logit bank).
-"""
+"""Block AttnRes (Attention over Residuals) fused Triton kernels and PyTorch fallback."""
 
 from __future__ import annotations
 
@@ -18,6 +10,7 @@ import torch.nn.functional as F
 from vllm.triton_utils import tl, triton
 
 from vllm_omni.model_executor.models.haru.pdl import is_pdl_supported
+from vllm_omni.model_executor.models.zonos3_small.refcomp import apply_interleaved_rope
 
 _USE_PDL: bool = bool(is_pdl_supported())
 
@@ -40,8 +33,6 @@ def _attnres_mix_rms_norm_kernel(
     query_idx,
     hidden_size,
     EPS: tl.constexpr,
-    HAS_RSTD: tl.constexpr,
-    HAS_BANK_LOGITS: tl.constexpr,
     USE_PDL: tl.constexpr,
     BLOCK_D: tl.constexpr,
     NUM_COMPLETED: tl.constexpr,
@@ -63,16 +54,10 @@ def _attnres_mix_rms_norm_kernel(
         x_inv_rms = tl.rsqrt((tl.sum(x_val * x_val, axis=0) * inv_hidden + EPS).to(tl.float32))
         x_logit = tl.sum(x_val * x_inv_rms * q, axis=0).to(tl.float32)
 
+        logits = bank_logits_ptr + row * stride_bl_row + query_idx
         max_logit = x_logit
         for b in tl.static_range(0, NUM_COMPLETED):
-            if HAS_BANK_LOGITS:
-                logit = tl.load(bank_logits_ptr + row * stride_bl_row + b * stride_bl_blk + query_idx).to(tl.float32)
-            else:
-                v = tl.load(bank_ptr + row * stride_bank_row + b * stride_bank_blk + offs, mask=mask, other=0.0).to(
-                    tl.float32
-                )
-                inv_rms = tl.rsqrt((tl.sum(v * v, axis=0) * inv_hidden + EPS).to(tl.float32))
-                logit = tl.sum(v * inv_rms * q, axis=0).to(tl.float32)
+            logit = tl.load(logits + b * stride_bl_blk).to(tl.float32)
             max_logit = tl.maximum(max_logit, logit)
 
         x_w = tl.exp(x_logit - max_logit).to(tl.float32)
@@ -82,11 +67,7 @@ def _attnres_mix_rms_norm_kernel(
             v = tl.load(bank_ptr + row * stride_bank_row + b * stride_bank_blk + offs, mask=mask, other=0.0).to(
                 tl.float32
             )
-            if HAS_BANK_LOGITS:
-                logit = tl.load(bank_logits_ptr + row * stride_bl_row + b * stride_bl_blk + query_idx).to(tl.float32)
-            else:
-                inv_rms = tl.rsqrt((tl.sum(v * v, axis=0) * inv_hidden + EPS).to(tl.float32))
-                logit = tl.sum(v * inv_rms * q, axis=0).to(tl.float32)
+            logit = tl.load(logits + b * stride_bl_blk).to(tl.float32)
             w = tl.exp(logit - max_logit).to(tl.float32)
             acc += v * w
             denom += w
@@ -98,7 +79,7 @@ def _attnres_mix_rms_norm_kernel(
     out_f32 = mixed * mix_rstd * norm_w
     out = out_f32.to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row * stride_out_row + offs, out, mask=mask)
-    if HAS_RSTD:
+    if rstd_ptr is not None:
         out_bf16_f32 = out.to(tl.float32)
         out_rstd = tl.rsqrt((tl.sum(out_bf16_f32 * out_bf16_f32, axis=0) * inv_hidden + EPS).to(tl.float32))
         tl.store(rstd_ptr + row, out_rstd)
@@ -146,21 +127,19 @@ def attnres_mix_reference(
 
 @torch.library.custom_op(
     "vllm_omni::zonos3_attnres_mix_rms_norm",
-    mutates_args=("out", "rstd_buf"),
+    mutates_args=("out", "rstd_out"),
 )
 def _attnres_mix_rms_norm_op(
     x: torch.Tensor,
     bank: torch.Tensor,
-    bl_buf: torch.Tensor,
+    bank_logits: torch.Tensor,
     query: torch.Tensor,
     norm_weight: torch.Tensor,
     out: torch.Tensor,
-    rstd_buf: torch.Tensor,
+    rstd_out: torch.Tensor | None,
     num_completed: int,
     query_idx: int,
     eps: float,
-    has_rstd: bool,
-    has_bl: bool,
 ) -> None:
     n_rows, hidden = x.shape
     block_d = triton.next_power_of_2(hidden)
@@ -171,45 +150,25 @@ def _attnres_mix_rms_norm_op(
     _attnres_mix_rms_norm_kernel[(n_rows,)](
         x,
         bank,
-        bl_buf,
+        bank_logits,
         query,
         norm_weight,
         out,
-        rstd_buf,
+        rstd_out,
         x.stride(0),
         bank.stride(0),
         bank.stride(1),
-        bl_buf.stride(0),
-        bl_buf.stride(1),
+        bank_logits.stride(0),
+        bank_logits.stride(1),
         out.stride(0),
         query_idx,
         hidden,
         EPS=float(eps),
-        HAS_RSTD=has_rstd,
-        HAS_BANK_LOGITS=has_bl,
         USE_PDL=_USE_PDL,
         BLOCK_D=block_d,
         NUM_COMPLETED=num_completed,
         **launch_kw,
     )
-
-
-@_attnres_mix_rms_norm_op.register_fake
-def _attnres_mix_rms_norm_op_fake(
-    x: torch.Tensor,
-    bank: torch.Tensor,
-    bl_buf: torch.Tensor,
-    query: torch.Tensor,
-    norm_weight: torch.Tensor,
-    out: torch.Tensor,
-    rstd_buf: torch.Tensor,
-    num_completed: int,
-    query_idx: int,
-    eps: float,
-    has_rstd: bool,
-    has_bl: bool,
-) -> None:
-    del x, bank, bl_buf, query, norm_weight, out, rstd_buf, num_completed, query_idx, eps, has_rstd, has_bl
 
 
 def attnres_mix_rms_norm(
@@ -224,7 +183,7 @@ def attnres_mix_rms_norm(
     bank_logits: torch.Tensor | None = None,
     query_idx: int = 0,
 ) -> torch.Tensor:
-    """Fused Block AttnRes mix + affine RMSNorm (Triton custom op on CUDA, PyTorch fallback on CPU).
+    """Mix block residuals and apply affine RMSNorm, fused on CUDA with cached logits.
 
     When ``rstd_out`` is provided, writes ``rsqrt(mean(out^2) + eps)`` per row (used by the
     fused Latent MoE router to avoid a separate ``gate_norm`` kernel).
@@ -234,25 +193,8 @@ def attnres_mix_rms_norm(
         out = torch.empty_like(x)
     if n_rows == 0:
         return out
-    if x.is_cuda and hidden <= 8192 and num_completed <= 16:
-        has_rstd = rstd_out is not None
-        rstd_buf = rstd_out if rstd_out is not None else x.new_empty((1,), dtype=torch.float32)
-        has_bl = bank_logits is not None
-        bl_buf = bank_logits if bank_logits is not None else x.new_empty((1, 1, 1), dtype=torch.float32)
-        _attnres_mix_rms_norm_op(
-            x,
-            bank,
-            bl_buf,
-            query,
-            norm_weight,
-            out,
-            rstd_buf,
-            num_completed,
-            query_idx,
-            float(eps),
-            has_rstd,
-            has_bl,
-        )
+    if x.is_cuda and bank_logits is not None and hidden <= 8192 and num_completed <= 16:
+        _attnres_mix_rms_norm_op(x, bank, bank_logits, query, norm_weight, out, rstd_out, num_completed, query_idx, eps)
         return out
 
     mixed = attnres_mix_reference(bank, num_completed, x, query, eps=eps)
@@ -363,20 +305,6 @@ def _qk_norm_rope_op(
     )
 
 
-@_qk_norm_rope_op.register_fake
-def _qk_norm_rope_op_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    temperature: torch.Tensor,
-    rope_cache: torch.Tensor,
-    positions: torch.Tensor,
-    q_out: torch.Tensor,
-    k_out: torch.Tensor,
-    eps: float,
-) -> None:
-    del q, k, temperature, rope_cache, positions, q_out, k_out, eps
-
-
 def qk_norm_rope(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -387,13 +315,11 @@ def qk_norm_rope(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused QK RMSNorm + per-head temperature scale + interleaved RoPE (Triton custom op on CUDA)."""
     n_rows, num_q_heads, head_dim = q.shape
-    num_k_heads = k.shape[1]
-    q_out = torch.empty((n_rows, num_q_heads, head_dim), dtype=q.dtype, device=q.device)
-    k_out = torch.empty((n_rows, num_k_heads, head_dim), dtype=k.dtype, device=k.device)
-    if n_rows == 0:
-        return q_out, k_out
-    if q.is_cuda and (head_dim & (head_dim - 1)) == 0 and head_dim >= 16:
-        _qk_norm_rope_op(q, k, temperature, rope_cache, positions, q_out, k_out, float(eps))
+    if n_rows == 0 or (q.is_cuda and (head_dim & (head_dim - 1)) == 0 and head_dim >= 16):
+        q_out = q.new_empty(q.shape)
+        k_out = k.new_empty(k.shape)
+        if n_rows:
+            _qk_norm_rope_op(q, k, temperature, rope_cache, positions, q_out, k_out, eps)
         return q_out, k_out
 
     temp_scale = temperature.abs().to(q.dtype).view(1, num_q_heads, 1)
@@ -401,16 +327,4 @@ def qk_norm_rope(
     k_n = F.rms_norm(k, (head_dim,), eps=eps)
     cs = rope_cache[positions.long()].unsqueeze(1)
     cos, sin = cs[..., 0], cs[..., 1]
-    qf = q_n.float().unflatten(-1, (-1, 2))
-    kf = k_n.float().unflatten(-1, (-1, 2))
-    q_out.copy_(
-        torch.stack((qf[..., 0] * cos - qf[..., 1] * sin, qf[..., 0] * sin + qf[..., 1] * cos), dim=-1)
-        .flatten(-2)
-        .to(q.dtype)
-    )
-    k_out.copy_(
-        torch.stack((kf[..., 0] * cos - kf[..., 1] * sin, kf[..., 0] * sin + kf[..., 1] * cos), dim=-1)
-        .flatten(-2)
-        .to(k.dtype)
-    )
-    return q_out, k_out
+    return apply_interleaved_rope(q_n, cos, sin), apply_interleaved_rope(k_n, cos, sin)

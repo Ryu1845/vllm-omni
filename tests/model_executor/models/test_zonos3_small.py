@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -20,7 +22,6 @@ from vllm_omni.model_executor.models.zonos3_small.attnres import (
 from vllm_omni.model_executor.models.zonos3_small.constants import (
     AUDIO_EOS_TOKEN_ID,
     AUDIO_PAD_TOKEN_ID,
-    AUDIO_TOKEN_ID,
     AUDIO_VOCAB_SIZE,
     BOS_TOKEN_ID,
     EOS_TOKEN_ID,
@@ -30,16 +31,14 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     TTS_TOKEN_ID,
 )
 from vllm_omni.model_executor.models.zonos3_small.prompt import (
-    AudioSpan,
     ChatTurn,
     Mode,
     Reference,
-    StreamedTTSBuffer,
+    Zonos3TextTokenizer,
     build_asr_prompt,
     build_chat_prompt,
     build_generate_prompt,
     build_raw_audio_prompt,
-    build_raw_text_prompt,
     build_rows,
     build_translate_prompt,
     build_tts_prompt,
@@ -66,17 +65,11 @@ from vllm_omni.transformers_utils.configs.zonos3_small import Zonos3SmallConfig
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-class _DummyTextEncoder:
-    """Minimal deterministic TextEncoder stub for CPU unit tests."""
-
-    def text_ids(self, text: str) -> list[int]:
+def _test_tokenizer() -> Zonos3TextTokenizer:
+    def encode(text: str, add_special_tokens: bool = False) -> list[int]:
         return [100 + (ord(c) % 200) for c in text]
 
-    def chat_text_ids(self, text: str) -> list[int]:
-        return self.text_ids(text)
-
-    def decode(self, ids) -> str:
-        return "".join(chr(65 + (int(i) % 26)) for i in ids)
+    return Zonos3TextTokenizer(SimpleNamespace(encode=encode), bpe_offset=0)
 
 
 def test_config_and_registries() -> None:
@@ -109,7 +102,7 @@ def test_config_and_registries() -> None:
     assert zonos_violations == []
 
 
-def test_delay_shear_and_audio_span() -> None:
+def test_delay_shear_round_trip() -> None:
     codes = torch.arange(30, dtype=torch.long).reshape(3, NUM_CODEBOOKS)
     closed = shear(codes, closed=True)
     assert closed.shape == (3 + NUM_CODEBOOKS, NUM_CODEBOOKS)
@@ -119,25 +112,14 @@ def test_delay_shear_and_audio_span() -> None:
     for c in range(NUM_CODEBOOKS):
         assert int(closed[3 + c, c]) == AUDIO_EOS_TOKEN_ID
 
-    span = AudioSpan(max_frames=5)
-    emitted_all: list[torch.Tensor] = []
-    for step in range(3 + NUM_CODEBOOKS):
-        force, allow = span.controls()
-        assert (force == -1).all()
-        if step == 0:
-            assert not bool(allow.any())
-        row = closed[step]
-        out = span.push(row)
-        if out is not None:
-            emitted_all.append(out)
-    assert span.complete is True
-    assert span.length_stop is False
-    reconstructed = torch.cat(emitted_all, dim=0)
-    assert torch.equal(reconstructed, codes.to(torch.int16))
+    cb = torch.arange(NUM_CODEBOOKS)
+    frames = torch.arange(len(codes))[:, None]
+    torch.testing.assert_close(closed[frames + cb, cb], codes)
+    torch.testing.assert_close(shear(codes, closed=False), closed[: len(codes)])
 
 
 def test_all_task_prompt_builders() -> None:
-    tok = _DummyTextEncoder()
+    tok = _test_tokenizer()
     ref_codes = torch.randint(0, 100, (6, NUM_CODEBOOKS))
 
     tts_p = build_tts_prompt(tok, "hello", voices=[Reference(ref_codes, "ref")], instructions="calm", pauses=True)
@@ -168,19 +150,19 @@ def test_all_task_prompt_builders() -> None:
     assert raw_a_rows.tokens[0, NUM_CODEBOOKS] == BOS_TOKEN_ID
     assert raw_a_rows.tokens[1, NUM_CODEBOOKS] == EOS_TOKEN_ID
 
-    raw_t = build_raw_text_prompt(tok, "abc", max_tokens=16)
-    assert raw_t.mode is Mode.TEXT
-    assert raw_t.stop_token_id == EOS_TOKEN_ID
 
-    stream_buf = StreamedTTSBuffer(tok)
-    stream_buf.feed("one two ")
-    assert stream_buf.pop_chunk() is None
-    stream_buf.feed("three four ")
-    chunk = stream_buf.pop_chunk()
-    assert chunk is not None
-    chunk_rows, max_f, eot = chunk
-    assert max_f > 0 and eot is False
-    assert chunk_rows[-1][NUM_CODEBOOKS] == AUDIO_TOKEN_ID
+def test_continue_prefers_audio_codes_to_reference() -> None:
+    from vllm_omni.model_executor.models.zonos3_small.model_state import Zonos3ModelState
+
+    state = object.__new__(Zonos3ModelState)
+    state.model = SimpleNamespace(config=Zonos3SmallConfig())
+    state._tokenizer = _test_tokenizer()
+    codes = torch.arange(3 * NUM_CODEBOOKS).view(3, NUM_CODEBOOKS)
+    info = {"task": "continue", "audio_codes": codes, "ref_codes": torch.zeros_like(codes)}
+    rows, mode, *_, prefix = state._build_request_rows("test", [], info, max_tokens=64)
+    assert mode is Mode.AUDIO
+    torch.testing.assert_close(prefix, codes)
+    torch.testing.assert_close(rows.tokens[2:, :NUM_CODEBOOKS], shear(codes, closed=False))
 
 
 def test_attnres_mix_rms_norm_parity() -> None:
@@ -309,6 +291,15 @@ def test_refcomp_tiny_forward() -> None:
     )
     seg1 = torch.randint(0, 64, (5, NUM_CODEBOOKS))
     seg2 = torch.randint(0, 64, (3, NUM_CODEBOOKS))
+    deq = mod.dequantizer
+    packed = deq.latents(torch.cat((seg1, seg2)), torch.tensor([0, 5, 8]))
+    separate = [deq.decode(seg.T.unsqueeze(0))[0].T for seg in (seg1, seg2)]
+    torch.testing.assert_close(packed, torch.cat(separate))
+    history = torch.zeros(2, 2, 16, 4)
+    chunks = [deq.decode(chunk.T.unsqueeze(0), history, torch.tensor([1])) for chunk in seg1.split(2)]
+    torch.testing.assert_close(torch.cat(chunks, dim=-1)[0].T, separate[0])
+    assert not history[:, 0].any()
+
     out = mod.encode_segments([(seg1, 2), (seg2, 4)])
     assert out.shape == (compressed_rows(5, 2) + compressed_rows(3, 4), 64)
     assert torch.isfinite(out).all()
@@ -401,14 +392,16 @@ def test_wave_encoder_and_refcomp_x_asr(tmp_path) -> None:
     assert rows_latents.shape == (2, 64)
     assert torch.equal(rows_latents, rows_codes)
 
-    tok = _DummyTextEncoder()
+    tok = _test_tokenizer()
     asr_p = build_asr_prompt(tok, lat, x_user=4)
     asr_rows = build_rows(asr_p.ops)
     assert len(asr_rows.ctx) == 1 and asr_rows.ctx[0].x == 4 and asr_rows.ctx[0].rows == 1
 
 
 def test_nvfp4_quantize_round_trip() -> None:
-    from vllm_omni.model_executor.models.zonos3_small.nvfp4 import dequantize_nvfp4, quantize_nvfp4
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import dequantize_to_dtype
+
+    from vllm_omni.quantization.flashinfer_moe import quantize_nvfp4
 
     g = torch.Generator().manual_seed(3)
     w = torch.randn(2, 64, 64, generator=g) * 0.1
@@ -416,14 +409,15 @@ def test_nvfp4_quantize_round_trip() -> None:
     assert packed.dtype == torch.uint8 and packed.shape == (2, 64, 32)
     assert bscale.dtype == torch.float8_e4m3fn and bscale.shape == (2, 64, 4)
     assert gscale.dtype == torch.float32 and gscale.shape == (2,)
-    deq = dequantize_nvfp4(packed, bscale, gscale, torch.float32)
+    deq = dequantize_to_dtype(packed, bscale, gscale, torch.float32, swizzle=False)
     assert float((deq - w).norm() / w.norm()) < 0.12
 
 
 def test_nvfp4_fused_checkpoint_layout() -> None:
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import dequantize_to_dtype
+
     from vllm_omni.model_executor.models.haru.router import BiasedLogitsTopKRouter
-    from vllm_omni.model_executor.models.zonos3_small.nvfp4 import dequantize_nvfp4
-    from vllm_omni.model_executor.models.zonos3_small.nvfp4_moe import FlashInferNvfp4Experts
+    from vllm_omni.quantization.flashinfer_moe import FlashInferNvfp4Experts
 
     # The 33rd expert is loaded in a partial final chunk.
     cfg = Zonos3SmallConfig(num_experts=33, moe_latent_size=64, moe_intermediate_size=64)
@@ -431,55 +425,53 @@ def test_nvfp4_fused_checkpoint_layout() -> None:
     owner.register_buffer("expert_bias", torch.zeros(cfg.num_experts))
     router = BiasedLogitsTopKRouter(cfg.num_experts_per_tok, cfg.num_experts, owner)
     assert not router.supports_monolithic_kernels
-    experts = FlashInferNvfp4Experts(cfg, router, max_tokens=128)
+    experts = FlashInferNvfp4Experts(router, cfg.moe_latent_size, cfg.moe_intermediate_size, max_tokens=128)
     down = torch.arange(33, dtype=torch.float32)[:, None, None].expand(33, 64, 64).contiguous()
     gate_up = torch.cat((down, -down), dim=1)
     loaded = set(experts.load_weights([("down_proj", down), ("gate_up_proj", gate_up)]))
     assert loaded == set(dict(experts.named_parameters()))
     torch.testing.assert_close(
-        dequantize_nvfp4(experts.w1, experts.w1_scale, experts.w1_global_scale), gate_up.bfloat16()
+        dequantize_to_dtype(experts.w1, experts.w1_scale, experts.w1_global_scale, torch.bfloat16, swizzle=False),
+        gate_up.bfloat16(),
     )
-    torch.testing.assert_close(dequantize_nvfp4(experts.w2, experts.w2_scale, experts.w2_global_scale), down.bfloat16())
+    torch.testing.assert_close(
+        dequantize_to_dtype(experts.w2, experts.w2_scale, experts.w2_global_scale, torch.bfloat16, swizzle=False),
+        down.bfloat16(),
+    )
     assert experts(torch.empty(0, 64), torch.empty(0, 33)).shape == (0, 64)
     with pytest.raises(ValueError, match="down_proj shape"):
         list(experts.load_weights([("down_proj", down[:-1])]))
 
 
-def test_continue_prefix_controls_match_audiospan() -> None:
+@pytest.mark.parametrize("prefix_len", [0, 3, 14])
+def test_continue_prefix_controls(prefix_len: int) -> None:
     from vllm_omni.model_executor.models.zonos3_small.sampling import (
         build_prefix_force_table,
         compute_audio_step_controls,
     )
 
-    cb_range = torch.arange(NUM_CODEBOOKS, dtype=torch.int64)
-    g = torch.Generator().manual_seed(11)
-    for prefix_len in (0, 3, 14):
-        max_frames = 12
-        if prefix_len > 0:
-            prefix = torch.randint(0, 1024, (prefix_len, NUM_CODEBOOKS), generator=g)
-            prefix_table = build_prefix_force_table(prefix).unsqueeze(0)
-            has_prefix = torch.tensor([True], dtype=torch.bool)
-            span = AudioSpan(max_frames, prefix=prefix)
-        else:
-            prefix_table = torch.full((1, NUM_CODEBOOKS - 1, NUM_CODEBOOKS), -1, dtype=torch.int64)
-            has_prefix = torch.tensor([False], dtype=torch.bool)
-            span = AudioSpan(max_frames)
-
-        cur_end = torch.tensor([-1], dtype=torch.int64)
-        max_steps = torch.tensor([max_frames], dtype=torch.int64)
-        for step in range(max_frames + 2):
-            exp_force, exp_allow = span.controls()
-            _, got_force, got_allow = compute_audio_step_controls(
-                cb_range,
-                torch.tensor([step], dtype=torch.int64),
-                cur_end,
-                max_steps,
-                has_prefix,
-                prefix_table,
-            )
-            assert torch.equal(got_force[0], exp_force), f"prefix_len={prefix_len} step={step}"
-            assert torch.equal(got_allow[0], exp_allow), f"prefix_len={prefix_len} step={step}"
-            span.push(torch.where(exp_force >= 0, exp_force, torch.zeros_like(exp_force)))
+    cb = torch.arange(NUM_CODEBOOKS)
+    max_frames = 12
+    prefix = torch.arange(prefix_len * NUM_CODEBOOKS, dtype=torch.int32).reshape(NUM_CODEBOOKS, prefix_len).T
+    table = build_prefix_force_table(prefix)
+    for step in range(max_frames + 2):
+        _, force, allow = compute_audio_step_controls(
+            cb,
+            torch.tensor([step]),
+            torch.tensor([-1]),
+            torch.tensor([max_frames]),
+            torch.tensor([bool(prefix_len)]),
+            table.unsqueeze(0),
+        )
+        expected = torch.full_like(cb, -1)
+        for c in range(NUM_CODEBOOKS):
+            frame = prefix_len + step - c
+            if 0 <= frame < prefix_len:
+                expected[c] = prefix[frame, c]
+        if step == max_frames:
+            expected[0] = AUDIO_EOS_TOKEN_ID
+        torch.testing.assert_close(force[0], expected)
+        torch.testing.assert_close(allow[0], step - cb >= (0 if prefix_len else 1))
 
 
 def test_resolve_codec_directory(tmp_path, monkeypatch) -> None:

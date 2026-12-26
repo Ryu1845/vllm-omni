@@ -18,7 +18,6 @@ from vllm_omni.entrypoints.openai.tts_adapters.base import (
     SpeechServingContext,
     apply_max_new_tokens,
 )
-from vllm_omni.model_executor.models.zonos3_small.codec_decoder import EXTERNAL_SAMPLES_PER_FRAME
 from vllm_omni.model_executor.models.zonos3_small.codec_encoder import resample_to_44k
 from vllm_omni.model_executor.models.zonos3_small.constants import (
     CODEBOOK_SIZE,
@@ -26,17 +25,14 @@ from vllm_omni.model_executor.models.zonos3_small.constants import (
     NUM_CODEBOOKS,
     REFCOMP_X_TTS,
     SAMPLE_RATE_HZ,
+    audio_frames,
 )
 from vllm_omni.model_executor.models.zonos3_small.prompt import (
-    Reference,
     Zonos3TextTokenizer,
-    build_generate_prompt,
-    build_raw_audio_prompt,
-    build_tts_prompt,
+    build_speech_prompt,
     chunk_max_frames,
     count_rows,
     normalize_text,
-    parse_history_turns,
 )
 
 _SUPPORTED_AUDIO_TASKS = ("tts", "generate", "continue")
@@ -147,7 +143,6 @@ class Zonos3SmallTTSAdapter(ARTTSAdapter):
         instructions = request.instructions or extra.get("instructions")
         pauses = bool(extra.get("pauses", False))
 
-        voices: list[Reference] = []
         ref_codes_raw = getattr(request, "ref_audio_codes", None)
         info: dict[str, object] = {
             "task": task,
@@ -159,56 +154,31 @@ class Zonos3SmallTTSAdapter(ARTTSAdapter):
 
         placeholder_codes: torch.Tensor | None = None
         if ref_codes_raw is not None:
-            codes_arr = np.ascontiguousarray(np.asarray(ref_codes_raw, dtype=np.int64).T)
-            codes_t = torch.from_numpy(codes_arr)
-            placeholder_codes = codes_t
-            voices.append(Reference(codes=codes_t, transcript=request.ref_text))
-            info["ref_codes"] = codes_t
-            if request.ref_text:
-                info["ref_text"] = request.ref_text
+            placeholder_codes = torch.as_tensor(ref_codes_raw, dtype=torch.long).T.contiguous()
+            info["ref_codes"] = placeholder_codes
         elif request.ref_audio is not None:
             wav_np, sr, _ = await self.ctx.server._resolve_ref_audio_array(request.ref_audio)
             wav_t = torch.from_numpy(np.ascontiguousarray(np.asarray(wav_np, dtype=np.float32)))
             if wav_t.ndim > 1:
                 wav_t = wav_t.mean(dim=-1 if wav_t.shape[-1] <= 8 else 0)
             wav_44k = resample_to_44k(wav_t, int(sr)).contiguous()
-            num_frames = max(1, math.ceil(wav_44k.shape[-1] / EXTERNAL_SAMPLES_PER_FRAME))
+            num_frames = audio_frames(wav_44k.shape[-1])
             placeholder_codes = torch.zeros((num_frames, NUM_CODEBOOKS), dtype=torch.long)
-            voices.append(Reference(codes=placeholder_codes, transcript=request.ref_text))
             info["ref_audio_wav"] = wav_44k
             info["ref_audio_sr"] = SAMPLE_RATE_HZ
-            if request.ref_text:
-                info["ref_text"] = request.ref_text
-
-        if request.voice and not has_inline_ref_audio and ref_codes_raw is None and request.ref_audio is None:
+        if placeholder_codes is not None and request.ref_text:
+            info["ref_text"] = request.ref_text
+        if request.voice and not has_inline_ref_audio and placeholder_codes is None:
             info["voice_name"] = request.voice.lower()
-
-        raw_history = extra.get("history")
-        history = parse_history_turns(raw_history)
-        if history:
-            info["history"] = raw_history
-
+        if extra.get("history"):
+            info["history"] = extra["history"]
         max_frames = request.max_new_tokens or (chunk_max_frames(text) if task == "tts" else 300)
+        info["max_frames"] = int(max_frames)
         tok = self._get_tokenizer()
         engine_client = self.ctx.engine_client
         hf_cfg = getattr(getattr(engine_client, "model_config", None), "hf_config", None)
         x_tts = int(getattr(hf_cfg, "refcomp_x_tts", None) or REFCOMP_X_TTS)
-        if task == "generate":
-            task_prompt = build_generate_prompt(tok, text, max_frames=max_frames)
-        elif task == "continue":
-            assert placeholder_codes is not None
-            task_prompt = build_raw_audio_prompt(placeholder_codes, max_frames=max_frames)
-        else:
-            task_prompt = build_tts_prompt(
-                tok,
-                text,
-                voices=voices,
-                instructions=instructions if isinstance(instructions, (str, list)) else None,
-                pauses=pauses,
-                history=history,
-                max_frames=max_frames,
-                x_tts=x_tts,
-            )
+        task_prompt = build_speech_prompt(tok, info, placeholder_codes, x_tts=x_tts)
         n_rows = count_rows(task_prompt.ops)
         if n_rows > MAX_PROMPT_ROWS:
             raise ValueError(f"Zonos3 prompt has {n_rows} rows, exceeding max_rows={MAX_PROMPT_ROWS}")
@@ -218,7 +188,6 @@ class Zonos3SmallTTSAdapter(ARTTSAdapter):
         for key in ("temperature", "top_p", "top_k"):
             if key in extra and extra[key] is not None:
                 info[key] = extra[key]
-        info["max_frames"] = int(max_frames)
 
         prompt: dict[str, object] = dict(tokens_input(prompt_token_ids=[0] * n_rows))
         prompt["additional_information"] = info

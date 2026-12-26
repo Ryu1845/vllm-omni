@@ -24,6 +24,9 @@ from torch import nn
 from vllm.logger import init_logger
 from vllm.transformers_utils.repo_utils import try_to_load_from_cache
 
+from vllm_omni.model_executor.models.zonos3_small.codec_layers import sinc_kernel, sinc_resample
+from vllm_omni.model_executor.models.zonos3_small.refcomp import apply_interleaved_rope
+
 logger = init_logger(__name__)
 
 WAVE_ENCODER_FILE = "wave_encoder.safetensors"
@@ -31,48 +34,6 @@ QUERY_BLOCK_TOKENS = 256
 BLOCKS_PER_PASS = 64
 LAYER_NORM_EPSILON = 1e-5
 ROTATION_PERIOD = 10000.0
-
-
-def _hann_sinc_kernel(
-    orig_freq: int,
-    new_freq: int,
-    gcd: int,
-    lowpass_filter_width: int = 16,
-    rolloff: float = 0.99,
-) -> tuple[torch.Tensor, int]:
-    """Build float32 Hann-windowed polyphase sinc kernel matching ``torchaudio.transforms.Resample``."""
-    orig = int(orig_freq) // gcd
-    new = int(new_freq) // gcd
-    base_freq = min(orig, new) * float(rolloff)
-    width = math.ceil(lowpass_filter_width * orig / base_freq)
-    idx = torch.arange(-width, width + orig, dtype=torch.float64)[None, None] / orig
-    t = torch.arange(0, -new, -1, dtype=torch.int64)[:, None, None] / new + idx
-    t *= base_freq
-    t.clamp_(-lowpass_filter_width, lowpass_filter_width)
-    window = torch.cos(t * math.pi / lowpass_filter_width / 2) ** 2
-    t *= math.pi
-    scale = base_freq / orig
-    kernels = torch.where(t == 0, torch.ones_like(t), t.sin() / t)
-    kernels *= window * scale
-    return kernels.to(dtype=torch.float32), width
-
-
-def _apply_sinc_kernel(
-    waveform: torch.Tensor,
-    orig_freq: int,
-    new_freq: int,
-    gcd: int,
-    kernel: torch.Tensor,
-    width: int,
-) -> torch.Tensor:
-    orig = int(orig_freq) // gcd
-    new = int(new_freq) // gcd
-    length = waveform.shape[-1]
-    padded = F.pad(waveform, (width, width + orig))
-    windows = padded.unfold(-1, kernel.shape[-1], orig)
-    resampled = (windows @ kernel[:, 0].t()).reshape(waveform.shape[0], -1)
-    target_length = math.ceil(new * length / orig)
-    return resampled[..., :target_length]
 
 
 class WaveLayer(nn.Module):
@@ -109,15 +70,6 @@ class WaveLayer(nn.Module):
             self.rotations[key] = (phases.cos()[:, None].float(), phases.sin()[:, None].float())
         return self.rotations[key]
 
-    def rotate(self, values: torch.Tensor, cosines: torch.Tensor, sines: torch.Tensor) -> torch.Tensor:
-        blocks, positions = values.shape[:2]
-        real, imaginary = values.float().view(blocks, positions, self.heads, self.head_width // 2, 2).unbind(-1)
-        return (
-            torch.stack((real * cosines - imaginary * sines, real * sines + imaginary * cosines), -1)
-            .flatten(-2)
-            .to(values.dtype)
-        )
-
     def attend(self, tokens: torch.Tensor, first: int, last: int) -> torch.Tensor:
         token_count, width = tokens.shape
         reach_back = self.context - 1
@@ -133,9 +85,9 @@ class WaveLayer(nn.Module):
         )
         before = wide_first - (first - reach_back)
         after = padded - before - (wide_last - wide_first)
-        key_blocks = F.pad(key, (0, 0, 0, 0, before, after)).unfold(0, window, QUERY_BLOCK_TOKENS).permute(0, 3, 1, 2)
-        value_blocks = (
-            F.pad(value, (0, 0, 0, 0, before, after)).unfold(0, window, QUERY_BLOCK_TOKENS).permute(0, 3, 1, 2)
+        key_blocks, value_blocks = (
+            F.pad(x, (0, 0, 0, 0, before, after)).unfold(0, window, QUERY_BLOCK_TOKENS).permute(0, 3, 1, 2)
+            for x in (key, value)
         )
         query_first = first - wide_first
         query_blocks = F.pad(
@@ -143,12 +95,12 @@ class WaveLayer(nn.Module):
             (0, 0, 0, 0, 0, block_count * QUERY_BLOCK_TOKENS - (last - first)),
         ).view(block_count, QUERY_BLOCK_TOKENS, self.heads, self.head_width)
         cosines, sines = self.rotation(window, tokens.device)
-        query_blocks = self.rotate(
+        query_blocks = apply_interleaved_rope(
             query_blocks,
             cosines[reach_back : reach_back + QUERY_BLOCK_TOKENS],
             sines[reach_back : reach_back + QUERY_BLOCK_TOKENS],
         )
-        key_blocks = self.rotate(key_blocks, cosines, sines)
+        key_blocks = apply_interleaved_rope(key_blocks, cosines, sines)
         in_clip = torch.zeros(padded, dtype=torch.bool, device=tokens.device)
         in_clip[before : before + wide_last - wide_first] = True
         distance = (
@@ -219,15 +171,16 @@ class WaveEncoder(nn.Module):
         self.frame_samples = int(layout["frame_samples"])
         self.internal_frame_samples = int(layout["internal_frame_samples"])
         self.patch_samples = int(layout["patch_samples"])
-        self._resample_gcd = math.gcd(self.sample_rate, self.internal_sample_rate)
-        kernel, width = _hann_sinc_kernel(
+        gcd = math.gcd(self.sample_rate, self.internal_sample_rate)
+        self.input_ratio = self.sample_rate // gcd
+        self.output_ratio = self.internal_sample_rate // gcd
+        kernel = sinc_kernel(
             self.sample_rate,
             self.internal_sample_rate,
-            self._resample_gcd,
+            phase_dtype=torch.int64,
             lowpass_filter_width=int(layout["resample"]["lowpass_filter_width"]),
             rolloff=float(layout["resample"]["rolloff"]),
         )
-        self._resample_width = width
         self.register_buffer("resample_kernel", kernel, persistent=False)
         self.encoder = nn.ModuleDict()
         self.stage_names: list[str] = []
@@ -277,13 +230,8 @@ class WaveEncoder(nn.Module):
                 device=device, dtype=torch.float32
             )
             with torch.autocast(device.type, enabled=False):
-                internal = _apply_sinc_kernel(
-                    padded[None],
-                    self.sample_rate,
-                    self.internal_sample_rate,
-                    self._resample_gcd,
-                    self.resample_kernel,
-                    self._resample_width,
+                internal = sinc_resample(
+                    padded[None], self.resample_kernel, self.input_ratio, self.output_ratio, use_matmul=True
                 )[0]
             tokens = internal[self.internal_frame_samples : (frame_count + 1) * self.internal_frame_samples].view(
                 -1, self.patch_samples

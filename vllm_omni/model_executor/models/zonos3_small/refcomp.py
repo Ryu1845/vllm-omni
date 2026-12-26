@@ -5,15 +5,18 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from itertools import accumulate, pairwise
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
 from torch import nn
-from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.attention import sdpa_kernel
 
+from vllm_omni.model_executor.models.zonos3_small.codec_decoder import DECODER_FILE, SemanticResidualQuantizer
+from vllm_omni.model_executor.models.zonos3_small.codec_layers import CODEC_ATTENTION_BACKENDS
 from vllm_omni.transformers_utils.configs.zonos3_small import Zonos3SmallConfig
-
-_SDPA_BACKENDS = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
 
 
 def compressed_rows(frames: int, x: int) -> int:
@@ -29,14 +32,15 @@ def frame_index_mixed(lengths: Sequence[int], xs: Sequence[int], width: int) -> 
     width_i = int(width)
     rows: list[torch.Tensor] = []
     offset = 0
+    slots = torch.arange(width_i)
     for n, x in zip(lengths, xs, strict=True):
         n_i, x_i = int(n), int(x)
         if not 1 <= x_i <= width_i:
             raise ValueError(f"segment x must be in [1, {width_i}], got {x_i}")
         g = compressed_rows(n_i, x_i)
-        local = torch.arange(g, dtype=torch.long)[:, None] * x_i + torch.arange(width_i, dtype=torch.long)[None, :]
-        valid = (torch.arange(width_i, dtype=torch.long)[None, :] < x_i) & (local < n_i)
-        rows.append(torch.where(valid, local + offset, torch.full_like(local, -1)))
+        local = torch.arange(g)[:, None] * x_i + slots
+        valid = (slots < x_i) & (local < n_i)
+        rows.append(torch.where(valid, local + offset, -1))
         offset += n_i
     return torch.cat(rows) if rows else torch.zeros((0, width_i), dtype=torch.long)
 
@@ -53,7 +57,7 @@ def group_frames(frames: torch.Tensor, frame_index: torch.Tensor, x: int) -> tor
     """Gather ``[F, D]`` frames by ``[G, x]`` indices -> ``[G, x * D]`` (zero where index is -1)."""
     n_frames = frames.shape[0]
     padded = torch.cat((frames, frames.new_zeros((1, frames.shape[1]))), dim=0)
-    index = torch.where(frame_index < 0, torch.full_like(frame_index, n_frames), frame_index)
+    index = torch.where(frame_index < 0, n_frames, frame_index)
     return padded[index.long()].reshape(index.shape[0], int(x) * frames.shape[1])
 
 
@@ -74,106 +78,45 @@ def apply_interleaved_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
     return torch.stack((x0 * cos - x1 * sin, x0 * sin + x1 * cos), dim=-1).flatten(-2).type_as(x)
 
 
-class _CausalConvNeXt(nn.Module):
-    def __init__(self, width: int, hidden: int, kernel: int) -> None:
-        super().__init__()
-        self.dwconv = nn.Conv1d(width, width, kernel, groups=width)
-        self.norm = nn.LayerNorm(width, eps=1e-6)
-        self.pwconv1 = nn.Linear(width, hidden)
-        self.pwconv2 = nn.Linear(hidden, width)
-        self.kernel = kernel
-
-    def forward(self, x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
-        x = x * keep
-        h = F.conv1d(
-            F.pad(x.t().unsqueeze(0), (self.kernel - 1, 0)),
-            self.dwconv.weight,
-            self.dwconv.bias,
-            groups=self.dwconv.groups,
-        )[0].t()
-        return x + self.pwconv2(F.gelu(self.pwconv1(self.norm(h))))
-
-
-def _segment_ids(cu: torch.Tensor, n_frames: int) -> torch.Tensor:
-    return torch.searchsorted(cu[1:].contiguous(), torch.arange(n_frames, device=cu.device, dtype=cu.dtype), right=True)
-
-
-class RefcompDequantizer(nn.Module):
+class RefcompDequantizer(SemanticResidualQuantizer):
     """Frozen FP32 dequantizer mapping ``codes [F, 10]`` -> ``z [F, 1024]`` per segment."""
 
-    def __init__(
-        self,
-        n_residual: int = 9,
-        codebook_size: int = 4096,
-        codebook_dim: int = 8,
-        width: int = 768,
-        hidden: int = 2048,
-        depth: int = 4,
-        latent_dim: int = 1024,
-        kernel: int = 7,
-    ) -> None:
-        super().__init__()
-        self.sem_codebook = nn.Embedding(codebook_size, codebook_dim)
-        self.sem_out = nn.Linear(codebook_dim, width)
-        self.head = nn.ModuleList([_CausalConvNeXt(width, hidden, kernel) for _ in range(depth)])
-        self.head_out = nn.Linear(width, latent_dim)
-        self.res_codebooks = nn.ModuleList([nn.Embedding(codebook_size, codebook_dim) for _ in range(n_residual)])
-        self.res_out = nn.ModuleList([nn.Linear(codebook_dim, latent_dim) for _ in range(n_residual)])
-        self.n_codebooks = 1 + n_residual
-        self.width = width
-        self.latent_dim = latent_dim
-        self.gap = kernel - 1
-        self.requires_grad_(False)
-
-    def load_from_codec_quantizer(self, quantizer: nn.Module) -> None:
-        """Copy weights from a loaded ``SemanticResidualQuantizer`` in FP32."""
-        with torch.no_grad():
-            sem_q = getattr(quantizer, "semantic_quantizer")
-            self.sem_codebook.weight.copy_(sem_q.codebook.weight.float())
-            self.sem_out.weight.copy_(sem_q.out_proj.weight.squeeze(-1).float())
-            self.sem_out.bias.copy_(sem_q.out_proj.bias.float())
-
-            sem_head = getattr(quantizer, "semantic_head")
-            for dst, src in zip(self.head, sem_head[:-1], strict=True):
-                dst.dwconv.weight.copy_(src.dwconv.weight.float())
-                dst.dwconv.bias.copy_(src.dwconv.bias.float())
-                dst.norm.weight.copy_(src.norm.weight.float())
-                dst.norm.bias.copy_(src.norm.bias.float())
-                dst.pwconv1.weight.copy_(src.pwconv1.weight.float())
-                dst.pwconv1.bias.copy_(src.pwconv1.bias.float())
-                dst.pwconv2.weight.copy_(src.pwconv2.weight.float())
-                dst.pwconv2.bias.copy_(src.pwconv2.bias.float())
-
-            self.head_out.weight.copy_(sem_head[-1].weight.squeeze(-1).float())
-            self.head_out.bias.copy_(sem_head[-1].bias.float())
-
-            res_qs = getattr(quantizer, "residual_quantizers")
-            for cb, out_lin, src_q in zip(self.res_codebooks, self.res_out, res_qs, strict=True):
-                cb.weight.copy_(src_q.codebook.weight.float())
-                out_lin.weight.copy_(src_q.out_proj.weight.squeeze(-1).float())
-                out_lin.bias.copy_(src_q.out_proj.bias.float())
+    @classmethod
+    def from_artifact(cls, codec_dir: str | Path, device: torch.device | str) -> RefcompDequantizer:
+        with safe_open(Path(codec_dir) / DECODER_FILE, framework="pt", device="cpu") as checkpoint:
+            weights = {
+                name.removeprefix("quantizer."): checkpoint.get_tensor(name)
+                for name in checkpoint.keys()
+                if name.startswith("quantizer.")
+            }
+        with torch.device("cpu"):
+            dequantizer = cls()
+        dequantizer.load_state_dict(weights)
+        return dequantizer.to(device=device, dtype=torch.float32).eval().requires_grad_(False)
 
     @torch.no_grad()
     def latents(self, codes: torch.Tensor, cu_frames: torch.Tensor) -> torch.Tensor:
-        device = self.sem_out.weight.device
+        blocks, projection = self.semantic_head[:-1], self.semantic_head[-1]
+        device = projection.weight.device
         codes = codes.to(device=device, dtype=torch.long)
         cu = cu_frames.to(device=device, dtype=torch.long)
-        n_frames = int(codes.shape[0])
-        n_segments = int(cu.numel()) - 1
+        n_frames = codes.shape[0]
         if n_frames == 0:
-            return torch.zeros((0, self.latent_dim), device=device, dtype=torch.float32)
-        segment = _segment_ids(cu, n_frames)
-        gidx = torch.arange(n_frames, device=device) + self.gap * (segment + 1)
-        n_flat = n_frames + self.gap * n_segments
-        q = torch.zeros((n_flat, self.width), device=device, dtype=torch.float32)
+            return torch.zeros((0, projection.out_channels), device=device, dtype=torch.float32)
+        gap = blocks[0].dwconv.left_padding if blocks else 0
+        positions = torch.arange(n_frames, device=device)
+        segment = torch.searchsorted(cu[1:].contiguous(), positions, right=True)
+        gidx = positions + gap * (segment + 1)
+        n_flat = n_frames + gap * (cu.numel() - 1)
+        q = torch.zeros((n_flat, projection.in_channels), device=device, dtype=torch.float32)
         keep = torch.zeros((n_flat, 1), device=device, dtype=torch.float32)
-        q[gidx] = self.sem_out(self.sem_codebook(codes[:, 0]))
+        q[gidx] = self.semantic_quantizer.decode(codes[:, 0])
         keep.index_fill_(0, gidx, 1.0)
-        for block in self.head:
-            q = block(q, keep)
-        z = self.head_out(q[gidx])
-        for i, (codebook, out_proj) in enumerate(zip(self.res_codebooks, self.res_out, strict=True)):
-            z = z + out_proj(codebook(codes[:, i + 1]))
+        for block in blocks:
+            q = block((q * keep).t().unsqueeze(0))[0].t()
+        z = F.linear(q[gidx], projection.weight.squeeze(-1), projection.bias)
+        for i, quantizer in enumerate(self.residual_quantizers, start=1):
+            z = z + quantizer.decode(codes[:, i])
         return z
 
 
@@ -184,7 +127,6 @@ class RefcompTransformerLayer(nn.Module):
         super().__init__()
         self.head_dim = head_dim
         self.num_heads = dim // head_dim
-        self.eps = eps
         self.attention_norm = nn.RMSNorm(dim, eps=eps)
         self.wqkv = nn.Linear(dim, 3 * dim, bias=False)
         self.temp = nn.Parameter(torch.ones(1, self.num_heads, 1))
@@ -198,7 +140,7 @@ class RefcompTransformerLayer(nn.Module):
         h: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        cu_frames: torch.Tensor,
+        cu: list[int],
     ) -> torch.Tensor:
         a = self.attention_norm(h)
         qkv = self.wqkv(a).unflatten(-1, (-1, self.head_dim))
@@ -209,9 +151,8 @@ class RefcompTransformerLayer(nn.Module):
         k = apply_interleaved_rope(k, cos, sin)
 
         out = torch.empty_like(q)
-        cu = cu_frames.tolist()
-        with sdpa_kernel(_SDPA_BACKENDS):
-            for lo, hi in zip(cu[:-1], cu[1:], strict=True):
+        with sdpa_kernel(CODEC_ATTENTION_BACKENDS):
+            for lo, hi in pairwise(cu):
                 if hi > lo:
                     qs = q[lo:hi].transpose(0, 1).unsqueeze(0)
                     ks = k[lo:hi].transpose(0, 1).unsqueeze(0)
@@ -253,8 +194,9 @@ class RefcompTransformer(nn.Module):
         cs = rope[segment_positions(cu_frames, z.shape[0])]
         cos, sin = cs[..., 0].unsqueeze(1), cs[..., 1].unsqueeze(1)
         h = self.w_in(self.in_norm(z))
+        cu = cu_frames.tolist()
         for layer in self.layers:
-            h = layer(h, cos, sin, cu_frames)
+            h = layer(h, cos, sin, cu)
         h = self.out_norm(h)
         rows = group_frames(h, frame_index, self.x)
         return self.proj2(F.gelu(self.proj1(rows)))
@@ -292,31 +234,22 @@ class RefcompModule(nn.Module):
         if not segments:
             return torch.zeros((0, self.hidden_size), device=device, dtype=dtype)
         lengths = [int(c.shape[0]) for c, _ in segments]
-        cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.long, device=device)
+        cu = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.long, device=device)
         fi = frame_index_mixed(lengths, [x for _, x in segments], self.x).to(device)
-        if all(c.is_floating_point() for c, _ in segments):
-            z = torch.cat([c.to(device=device, dtype=torch.bfloat16) for c, _ in segments]).to(dtype)
-        else:
-            if self.dequantizer is None:
-                raise RuntimeError(
-                    "RefcompDequantizer is not loaded; call attach_codec_components() with ZAC-1 codec weights."
-                )
-            if not any(c.is_floating_point() for c, _ in segments):
-                codes = torch.cat([c.to(device=device, dtype=torch.long) for c, _ in segments])
-                z = self.dequantizer.latents(codes, cu).to(torch.bfloat16).to(dtype)
-            else:
-                parts: list[torch.Tensor] = []
-                for c, _ in segments:
-                    if c.is_floating_point():
-                        parts.append(c.to(device=device, dtype=torch.bfloat16).to(dtype))
-                    else:
-                        seg_cu = torch.tensor([0, int(c.shape[0])], dtype=torch.long, device=device)
-                        parts.append(
-                            self.dequantizer.latents(c.to(device=device, dtype=torch.long), seg_cu)
-                            .to(torch.bfloat16)
-                            .to(dtype)
-                        )
-                z = torch.cat(parts)
+        inputs = [c for c, _ in segments]
+        if len(inputs) > 1 and not any(c.is_floating_point() for c in inputs):
+            inputs = [torch.cat([c.to(device=device, dtype=torch.long) for c in inputs])]
+        parts = []
+        for c in inputs:
+            if not c.is_floating_point():
+                if self.dequantizer is None:
+                    raise RuntimeError(
+                        "RefcompDequantizer is not loaded; call attach_codec_components() with ZAC-1 codec weights."
+                    )
+                offsets = cu if len(inputs) == 1 else cu.new_tensor([0, c.shape[0]])
+                c = self.dequantizer.latents(c, offsets)
+            parts.append(c.to(device=device, dtype=torch.bfloat16))
+        z = (parts[0] if len(parts) == 1 else torch.cat(parts)).to(dtype)
         proj = self.refcomp_projection(group_frames(z, fi, self.x))
         enc = self.refcomp_transformer(z, cu, fi, self._get_rope(device))
         return proj + enc

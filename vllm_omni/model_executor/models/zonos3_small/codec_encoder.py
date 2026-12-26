@@ -18,7 +18,6 @@ from vllm_omni.model_executor.models.zonos3_small.codec_decoder import (
     CONVNEXT_DEPTH,
     CONVNEXT_HIDDEN_DIMENSION,
     EXTERNAL_RESAMPLE_RATIO,
-    EXTERNAL_SAMPLES_PER_FRAME,
     INTERNAL_RESAMPLE_RATIO,
     INTERNAL_SAMPLES_PER_FRAME,
     LARGE_STAGE,
@@ -34,9 +33,10 @@ from vllm_omni.model_executor.models.zonos3_small.codec_layers import (
     TransformerStageSpec,
     convnext_stack,
     patch_down,
+    sinc_kernel,
     sinc_resample,
 )
-from vllm_omni.model_executor.models.zonos3_small.constants import SAMPLE_RATE_HZ
+from vllm_omni.model_executor.models.zonos3_small.constants import SAMPLE_RATE_HZ, SAMPLES_PER_FRAME, audio_frames
 
 ENCODER_FILE = "codec_encoder.safetensors"
 TEACHER_FILE = "teacher.safetensors"
@@ -70,28 +70,6 @@ ENCODER_TRANSFORMER_STAGES: tuple[TransformerStageSpec, ...] = (
     replace(SMALL_STAGE, output_dimension=640, context_frames=300),
     LARGE_STAGE,
 )
-
-
-def sinc_kernel(
-    orig_freq: int,
-    new_freq: int,
-    lowpass_filter_width: int = 6,
-    rolloff: float = 0.99,
-) -> torch.Tensor:
-    """Build Hann-windowed sinc resampling kernel matching torchaudio / ZAC-1 training."""
-    gcd = math.gcd(int(orig_freq), int(new_freq))
-    orig = int(orig_freq) // gcd
-    new = int(new_freq) // gcd
-    base_freq = min(orig, new) * rolloff
-    width = math.ceil(lowpass_filter_width * orig / base_freq)
-    idx = torch.arange(-width, width + orig, dtype=torch.float64)[None, None] / orig
-    t = torch.arange(0, -new, -1, dtype=torch.float64)[:, None, None] / new + idx
-    t = (t * base_freq).clamp_(-lowpass_filter_width, lowpass_filter_width)
-    window = torch.cos(t * math.pi / lowpass_filter_width / 2) ** 2
-    t = t * math.pi
-    scale = base_freq / orig
-    kernels = torch.where(t == 0, torch.ones_like(t), t.sin() / t)
-    return (kernels * window * scale).to(torch.float32)
 
 
 class _TeacherFeedForward(nn.Module):
@@ -259,6 +237,7 @@ class W2vBertSemanticFeatures(nn.Module):
         normed = _apply_ln(input_features, proj.layer_norm, torch.bfloat16)
         hidden = proj.projection(normed)
         bsz, n_frames, hidden_size = hidden.shape
+        positions = torch.arange(n_frames, device=hidden.device)
         for layer in self.teacher.encoder.layers:
             hidden = (
                 hidden.float()
@@ -269,7 +248,6 @@ class W2vBertSemanticFeatures(nn.Module):
             attn = layer.self_attn
             qkv = F.linear(norm_attn, attn.query_key_value_weight, attn.query_key_value_bias)
             q, k, v = qkv.view(bsz, n_frames, 3, attn.num_heads, attn.head_size).permute(2, 0, 3, 1, 4)
-            positions = torch.arange(n_frames, device=norm_attn.device)
             dist = (positions[None, :] - positions[:, None]).clamp(
                 -attn.left_max_position_embeddings, attn.right_max_position_embeddings
             ) + attn.left_max_position_embeddings
@@ -385,7 +363,8 @@ class Zonos3CodecEncoder(nn.Module):
             raise FileNotFoundError(f"Expected {encoder_file} in codec directory {codec_dir}")
         state = load_safetensors(str(encoder_file), device=str(device))
         to_internal_kernel = state.pop("to_internal_kernel").cpu()
-        encoder = cls(to_internal_kernel)
+        with torch.device("meta"):
+            encoder = cls(to_internal_kernel)
         encoder.load_state_dict(state, strict=True, assign=True)
         encoder = encoder.eval().requires_grad_(False)
         encoder.quantizer.semantic_quantizer.cache_normalized_codebook()
@@ -416,10 +395,8 @@ class Zonos3CodecEncoder(nn.Module):
         teacher_features: torch.Tensor,
     ) -> torch.Tensor:
         device = self.input_conv.weight.device
-        num_frames = max(1, math.ceil(waveform_44k.shape[-1] / EXTERNAL_SAMPLES_PER_FRAME))
-        padded = F.pad(
-            waveform_44k.float().cpu(), (0, num_frames * EXTERNAL_SAMPLES_PER_FRAME - waveform_44k.shape[-1])
-        )
+        num_frames = audio_frames(waveform_44k.shape[-1])
+        padded = F.pad(waveform_44k.float().cpu(), (0, num_frames * SAMPLES_PER_FRAME - waveform_44k.shape[-1]))
         internal = sinc_resample(
             padded.unsqueeze(0),
             self.to_internal_kernel.float(),
@@ -451,29 +428,24 @@ class Zonos3CodecEncoder(nn.Module):
                 "ensure teacher.safetensors and config.json exist in codec_dir."
             )
         wav = waveform_44k.float().reshape(-1)
-        total_frames = max(1, math.ceil(wav.shape[-1] / EXTERNAL_SAMPLES_PER_FRAME))
-        if total_frames <= LANE_FRAMES:
-            padded = F.pad(wav.cpu(), (0, total_frames * EXTERNAL_SAMPLES_PER_FRAME - wav.shape[-1]))
-            feats = self.teacher(padded, total_frames)
-            return self.encode_with_teacher_features(padded, feats)
-
+        total_frames = audio_frames(wav.shape[-1])
         chunks: list[torch.Tensor] = []
         start_f = 0
         while start_f < total_frames:
             ctx_start = max(0, start_f - LANE_CONTEXT_FRAMES)
             end_f = min(total_frames, ctx_start + LANE_FRAMES)
             lane_f = end_f - ctx_start
-            s0 = ctx_start * EXTERNAL_SAMPLES_PER_FRAME
-            s1 = end_f * EXTERNAL_SAMPLES_PER_FRAME
+            s0 = ctx_start * SAMPLES_PER_FRAME
+            s1 = end_f * SAMPLES_PER_FRAME
             seg = wav[s0:s1].cpu()
-            if seg.shape[-1] < lane_f * EXTERNAL_SAMPLES_PER_FRAME:
-                seg = F.pad(seg, (0, lane_f * EXTERNAL_SAMPLES_PER_FRAME - seg.shape[-1]))
+            if s1 > wav.numel():
+                seg = F.pad(seg, (0, s1 - wav.numel()))
             feats = self.teacher(seg, lane_f)
             lane_codes = self.encode_with_teacher_features(seg, feats)
             keep_from = start_f - ctx_start
             chunks.append(lane_codes[keep_from:])
             start_f = end_f
-        return torch.cat(chunks, dim=0)[:total_frames]
+        return torch.cat(chunks) if len(chunks) > 1 else chunks[0]
 
 
 def resample_to_44k(waveform: torch.Tensor, orig_sr: int) -> torch.Tensor:

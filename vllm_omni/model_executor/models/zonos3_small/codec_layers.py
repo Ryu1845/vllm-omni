@@ -58,18 +58,47 @@ def patch_up(hidden_states: torch.Tensor, patch_size: int) -> torch.Tensor:
     return patched.permute(0, 1, 3, 2).reshape(batch, channels // patch_size, frames * patch_size)
 
 
+def sinc_kernel(
+    orig_freq: int,
+    new_freq: int,
+    lowpass_filter_width: int = 6,
+    rolloff: float = 0.99,
+    *,
+    phase_dtype: torch.dtype = torch.float64,
+) -> torch.Tensor:
+    """Build Hann-windowed sinc resampling kernel matching torchaudio / ZAC-1 training."""
+    gcd = math.gcd(int(orig_freq), int(new_freq))
+    orig = int(orig_freq) // gcd
+    new = int(new_freq) // gcd
+    base_freq = min(orig, new) * rolloff
+    width = math.ceil(lowpass_filter_width * orig / base_freq)
+    idx = torch.arange(-width, width + orig, dtype=torch.float64)[None, None] / orig
+    t = torch.arange(0, -new, -1, dtype=phase_dtype)[:, None, None] / new + idx
+    t = (t * base_freq).clamp_(-lowpass_filter_width, lowpass_filter_width)
+    window = torch.cos(t * math.pi / lowpass_filter_width / 2) ** 2
+    t = t * math.pi
+    scale = base_freq / orig
+    kernels = torch.where(t == 0, torch.ones_like(t), t.sin() / t)
+    return (kernels * window * scale).to(torch.float32)
+
+
 def sinc_resample(
     waveform: torch.Tensor,
     kernel: torch.Tensor,
     input_ratio: int,
     output_ratio: int,
+    *,
+    use_matmul: bool = False,
 ) -> torch.Tensor:
     """Polyphase resample ``(B, samples)`` by ``output_ratio / input_ratio`` with a fixed sinc kernel."""
     batch, sample_count = waveform.shape
     kernel_half_width = (kernel.shape[-1] - input_ratio) // 2
-    padded = F.pad(waveform[:, None], (kernel_half_width, kernel_half_width + input_ratio))
-    phases = F.conv1d(padded, kernel, stride=input_ratio)
-    resampled = phases.transpose(1, 2).reshape(batch, -1)
+    padded = F.pad(waveform, (kernel_half_width, kernel_half_width + input_ratio))
+    if use_matmul:
+        phases = padded.unfold(-1, kernel.shape[-1], input_ratio) @ kernel[:, 0].t()
+    else:
+        phases = F.conv1d(padded[:, None], kernel, stride=input_ratio).transpose(1, 2)
+    resampled = phases.reshape(batch, -1)
     return resampled[:, : math.ceil(output_ratio * sample_count / input_ratio)]
 
 
@@ -135,9 +164,9 @@ class CausalConv1d(nn.Conv1d):
 class ConvNeXtBlock(nn.Module):
     """Causal ConvNeXt block on ``(B, C, T)`` without layer scale."""
 
-    def __init__(self, channels: int, hidden_channels: int) -> None:
+    def __init__(self, channels: int, hidden_channels: int, kernel: int = CONVNEXT_KERNEL_SIZE) -> None:
         super().__init__()
-        self.dwconv = CausalConv1d(channels, channels, CONVNEXT_KERNEL_SIZE, groups=channels)
+        self.dwconv = CausalConv1d(channels, channels, kernel, groups=channels)
         self.norm = nn.LayerNorm(channels, eps=CONVNEXT_LAYER_NORM_EPSILON)
         self.pwconv1 = nn.Linear(channels, hidden_channels)
         self.pwconv2 = nn.Linear(hidden_channels, channels)
@@ -162,11 +191,11 @@ def convnext_stack(blocks: nn.ModuleList | nn.Sequential, hidden_states: torch.T
 class FactorizedVectorQuantizer(nn.Module):
     """Low-dimensional cosine-similarity vector quantizer with in/out projections."""
 
-    def __init__(self, input_dimension: int, codebook_size: int) -> None:
+    def __init__(self, input_dimension: int, codebook_size: int, codebook_dim: int = CODEBOOK_DIMENSION) -> None:
         super().__init__()
-        self.in_proj = nn.Conv1d(input_dimension, CODEBOOK_DIMENSION, 1)
-        self.out_proj = nn.Conv1d(CODEBOOK_DIMENSION, input_dimension, 1)
-        self.codebook = nn.Embedding(codebook_size, CODEBOOK_DIMENSION)
+        self.in_proj = nn.Conv1d(input_dimension, codebook_dim, 1)
+        self.out_proj = nn.Conv1d(codebook_dim, input_dimension, 1)
+        self.codebook = nn.Embedding(codebook_size, codebook_dim)
         self.codebook_columns: torch.Tensor | None = None
         self.codebook_squares: torch.Tensor | None = None
 
@@ -189,7 +218,10 @@ class FactorizedVectorQuantizer(nn.Module):
         return codes, self.out_proj(straight_through)
 
     def decode(self, codes: torch.Tensor) -> torch.Tensor:
-        return self.out_proj(self.codebook(codes).transpose(1, 2))
+        vectors = self.codebook(codes)
+        if codes.ndim == 1:
+            return F.linear(vectors, self.out_proj.weight.squeeze(-1), self.out_proj.bias)
+        return self.out_proj(vectors.transpose(1, 2))
 
 
 def local_window_mask(

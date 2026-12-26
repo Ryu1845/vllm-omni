@@ -27,7 +27,6 @@ from vllm.sequence import IntermediateTensors
 from vllm_omni.model_executor.models.haru.gdn_pdl import enable_haru_pdl_chains
 from vllm_omni.model_executor.models.zonos3_small.backbone import Zonos3Backbone
 from vllm_omni.model_executor.models.zonos3_small.codec_decoder import (
-    Zonos3CodecDecoder,
     resolve_codec_directory,
 )
 from vllm_omni.model_executor.models.zonos3_small.codec_encoder import Zonos3CodecEncoder, resample_to_44k
@@ -48,7 +47,7 @@ from vllm_omni.model_executor.models.zonos3_small.processing import (
     Zonos3SmallMultiModalProcessor,
     Zonos3SmallProcessingInfo,
 )
-from vllm_omni.model_executor.models.zonos3_small.prompt import text_mask
+from vllm_omni.model_executor.models.zonos3_small.prompt import MASK_NAMES, text_mask
 from vllm_omni.model_executor.models.zonos3_small.refcomp import RefcompDequantizer, RefcompModule
 from vllm_omni.model_executor.models.zonos3_small.sampling import (
     compute_audio_step_controls,
@@ -139,9 +138,7 @@ class Zonos3Buffers:
         self.slot_has_prefix = torch.zeros((max_num_seqs + 1,), dtype=torch.bool, device=device)
         self.cb_range = torch.arange(NUM_CODEBOOKS, dtype=torch.int64, device=device)
 
-        self.text_masks = torch.stack((text_mask("PLAIN"), text_mask("TRANSCRIPT"), text_mask("RAW")), dim=0).to(
-            device=device
-        )
+        self.text_masks = torch.stack([text_mask(name) for name in MASK_NAMES]).to(device=device)
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -575,10 +572,7 @@ class Zonos3SmallForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, Su
             return
         device = self.embed_tokens.weight.device
         try:
-            decoder = Zonos3CodecDecoder.from_artifact(resolved, device="cpu")
-            deq = RefcompDequantizer()
-            deq.load_from_codec_quantizer(decoder.quantizer)
-            self.refcomp.dequantizer = deq.to(device=device, dtype=torch.float32).eval()
+            self.refcomp.dequantizer = RefcompDequantizer.from_artifact(resolved, device=device)
             logger.info("Attached Zonos3 RefcompDequantizer from %s", resolved)
         except FileNotFoundError:
             logger.debug("No codec_decoder.safetensors in %s; skipping dequantizer attach", resolved)
