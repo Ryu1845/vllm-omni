@@ -4,13 +4,14 @@
 
 from __future__ import annotations
 
-import secrets
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
 
 import numpy as np
 import torch
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
@@ -72,17 +73,6 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         self._has_audio: bool = False
         self._has_text: bool = False
         self._num_filtered = 0
-
-        pin = device.type == "cuda"
-        max_tok = self.step_buffers.max_num_tokens
-        max_seq = self.step_buffers.max_num_seqs
-        self._cpu_token_slots = torch.empty(max_tok, dtype=torch.int64, pin_memory=pin)
-        self._cpu_token_from_slot = torch.empty(max_tok, dtype=torch.bool, pin_memory=pin)
-        self._cpu_sample_rows = torch.empty(max_seq, dtype=torch.int64, pin_memory=pin)
-        self._cpu_sample_slots = torch.empty(max_seq, dtype=torch.int64, pin_memory=pin)
-        self._cpu_sample_valid = torch.empty(max_seq, dtype=torch.bool, pin_memory=pin)
-        self._cpu_sample_is_audio = torch.empty(max_seq, dtype=torch.bool, pin_memory=pin)
-        self._cpu_sample_text_mask_id = torch.empty(max_seq, dtype=torch.int64, pin_memory=pin)
 
     @cached_property
     def _tokenizer(self) -> Zonos3TextTokenizer:
@@ -262,7 +252,7 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         top_k = int(sampling_value("top_k", -1))
         top_p = float(np.float32(sampling_value("top_p", 1.0)))
         raw_seed = info.get("seed", getattr(params, "seed", None))
-        seed = int(raw_seed) if isinstance(raw_seed, (int, float, str)) else secrets.randbits(31)
+        seed = int(raw_seed) if isinstance(raw_seed, (int, float, str)) else zlib.crc32(req_id.encode())
         self._tracks_by_slot[req_index].filtered = top_k > 0 or top_p < 1.0
 
         buf = self.step_buffers
@@ -316,21 +306,13 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
         num_samples = min(padded_tokens, self.max_num_seqs)
 
         buf.override_mask[:padded_tokens].zero_()
-        cpu_tok_slots = self._cpu_token_slots[:padded_tokens]
-        cpu_tok_from = self._cpu_token_from_slot[:padded_tokens]
-        cpu_tok_slots.fill_(buf.dummy_slot)
-        cpu_tok_from.fill_(True)
-
-        cpu_s_rows = self._cpu_sample_rows[:num_samples]
-        cpu_s_slots = self._cpu_sample_slots[:num_samples]
-        cpu_s_valid = self._cpu_sample_valid[:num_samples]
-        cpu_s_audio = self._cpu_sample_is_audio[:num_samples]
-        cpu_s_mask = self._cpu_sample_text_mask_id[:num_samples]
-        cpu_s_rows.zero_()
-        cpu_s_slots.fill_(buf.dummy_slot)
-        cpu_s_valid.zero_()
-        cpu_s_audio.fill_(True)
-        cpu_s_mask.zero_()
+        cpu_tok_slots = np.full(padded_tokens, buf.dummy_slot, dtype=np.int64)
+        cpu_tok_from = np.ones(padded_tokens, dtype=bool)
+        cpu_s_rows = np.zeros(num_samples, dtype=np.int64)
+        cpu_s_slots = np.full(num_samples, buf.dummy_slot, dtype=np.int64)
+        cpu_s_valid = np.zeros(num_samples, dtype=bool)
+        cpu_s_audio = np.ones(num_samples, dtype=bool)
+        cpu_s_mask = np.zeros(num_samples, dtype=np.int64)
 
         valid_flags: list[bool] = []
         has_audio = False
@@ -346,12 +328,12 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
                 valid_flags.append(False)
                 continue
 
-            cpu_tok_slots[start : start + count].fill_(slot)
+            cpu_tok_slots[start : start + count] = slot
             prompt_len = len(track.prompt_rows.tokens)
             if done < prompt_len:
                 end = min(done + count, prompt_len)
                 n_copy = end - done
-                cpu_tok_from[start : start + n_copy].fill_(False)
+                cpu_tok_from[start : start + n_copy] = False
                 buf.token_rows[start : start + n_copy].copy_(
                     track.prompt_rows.tokens[done:end].to(device=self.device, dtype=torch.long),
                     non_blocking=True,
@@ -384,13 +366,13 @@ class Zonos3ModelState(OmniModelState, MambaHybridModelState):
             cpu_s_audio[idx] = track.mode is Mode.AUDIO
             cpu_s_mask[idx] = track.text_mask_id
 
-        buf.token_slots[:padded_tokens].copy_(cpu_tok_slots, non_blocking=True)
-        buf.token_from_slot[:padded_tokens].copy_(cpu_tok_from, non_blocking=True)
-        buf.sample_rows[:num_samples].copy_(cpu_s_rows, non_blocking=True)
-        buf.sample_slots[:num_samples].copy_(cpu_s_slots, non_blocking=True)
-        buf.sample_valid[:num_samples].copy_(cpu_s_valid, non_blocking=True)
-        buf.sample_is_audio[:num_samples].copy_(cpu_s_audio, non_blocking=True)
-        buf.sample_text_mask_id[:num_samples].copy_(cpu_s_mask, non_blocking=True)
+        async_tensor_h2d(cpu_tok_slots, out=buf.token_slots[:padded_tokens])
+        async_tensor_h2d(cpu_tok_from, out=buf.token_from_slot[:padded_tokens])
+        async_tensor_h2d(cpu_s_rows, out=buf.sample_rows[:num_samples])
+        async_tensor_h2d(cpu_s_slots, out=buf.sample_slots[:num_samples])
+        async_tensor_h2d(cpu_s_valid, out=buf.sample_valid[:num_samples])
+        async_tensor_h2d(cpu_s_audio, out=buf.sample_is_audio[:num_samples])
+        async_tensor_h2d(cpu_s_mask, out=buf.sample_text_mask_id[:num_samples])
         self._valid_rows = valid_flags
         self._has_audio = has_audio
         self._has_text = has_text

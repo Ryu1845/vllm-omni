@@ -17,6 +17,7 @@ from torch import nn
 from torch.nn.attention import sdpa_kernel
 from vllm.logger import init_logger
 
+from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.zonos3_small.audio_tokenizer import (
     CODEC_ATTENTION_BACKENDS,
@@ -35,6 +36,7 @@ from vllm_omni.model_executor.models.zonos3_small.audio_tokenizer import (
     ProjectedTransformer,
     SemanticResidualQuantizer,
     TransformerStageSpec,
+    append_history,
     convnext_stack,
     resolve_codec_directory,
     rotary_tables,
@@ -84,7 +86,6 @@ MAX_DECODER_GRAPH_FRAMES = 256
 STREAM_GRAPH_CHUNK_SIZES: tuple[int, ...] = (2, 4, 6, 8, 16, 24)
 STREAM_GRAPH_BATCH_SIZES: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
 MAX_STREAM_POOL_SLOTS = 32
-_UNSET_SLOT_POS = -1_000_000
 
 
 def patch_up(hidden_states: torch.Tensor, patch_size: int) -> torch.Tensor:
@@ -171,20 +172,16 @@ class _StreamBuffers:
         self.head_hist = torch.zeros(len(decoder.head.blocks), slots, ISTFT_HEAD_WIDTH, pad, device=device, dtype=dtype)
         self.stage_k: list[torch.Tensor] = []
         self.stage_v: list[torch.Tensor] = []
-        self.slot_pos: list[torch.Tensor] = []
         for stage in decoder.transformer_stages:
             spec = stage.spec
             hd = spec.model_dimension // spec.head_count
             shape = (spec.layer_count, slots, spec.head_count, spec.context_frames, hd)
             self.stage_k.append(torch.zeros(shape, device=device, dtype=dtype))
             self.stage_v.append(torch.zeros_like(self.stage_k[-1]))
-            self.slot_pos.append(
-                torch.full((slots, spec.context_frames), _UNSET_SLOT_POS, device=device, dtype=torch.long)
-            )
 
 
 class _StreamKVPool(_StreamBuffers):
-    """Preallocated slot pool for batched ring-buffer streaming ZAC-1 decoding."""
+    """Preallocated slot pool for batched streaming ZAC-1 decoding."""
 
     def __init__(
         self, decoder: Zonos3CodecDecoder, max_slots: int, device: torch.device, compute_dtype: torch.dtype
@@ -200,8 +197,6 @@ class _StreamKVPool(_StreamBuffers):
         slot = self.free_slots.pop()
         self.sem_hist[:, slot].zero_()
         self.head_hist[:, slot].zero_()
-        for pos in self.slot_pos:
-            pos[slot].fill_(_UNSET_SLOT_POS)
         return slot
 
     def release(self, slot: int) -> None:
@@ -403,35 +398,17 @@ class Zonos3CodecDecoder(nn.Module):
             spec = stage.spec
             hd = spec.model_dimension // spec.head_count
             ctx = spec.context_frames
-            write_pos = offsets * (1 << s_idx) + torch.arange(x.shape[1], device=codes.device)[None, :]
-            rot_cos, rot_sin = rotary_tables(write_pos.float(), hd)
-            rot_cos = rot_cos.unsqueeze(1)
-            rot_sin = rot_sin.unsqueeze(1)
-            write_idx = write_pos % ctx
-
-            positions = cache.slot_pos[s_idx]
-            cur_pos = positions if slot_ids is None else positions.index_select(0, slot_ids)
-            cur_pos.scatter_(1, write_idx, write_pos)
-            if slot_ids is not None:
-                positions.index_copy_(0, slot_ids, cur_pos)
-            q_pos = write_pos[:, :, None]
-            k_pos = cur_pos[:, None, :]
+            positions = offsets * (1 << s_idx) + torch.arange(-ctx, x.shape[1], device=codes.device)[None, :]
+            rot_cos, rot_sin = rotary_tables(positions[:, ctx:].float(), hd)
+            q_pos = positions[:, ctx:, None]
+            k_pos = positions[:, None, :]
             allowed = (k_pos <= q_pos) & (k_pos > q_pos - ctx) & (k_pos >= 0)
             attn_mask = torch.where(allowed, 0.0, float("-inf")).to(self._compute_dtype)[:, None, :, :]
 
             for l_idx, layer in enumerate(stage.layers):
                 q, k, v = layer.rotated_qkv(x, rot_cos, rot_sin)
-                k_cache = cache.stage_k[s_idx][l_idx]
-                v_cache = cache.stage_v[s_idx][l_idx]
-                if slot_ids is None:
-                    indices = write_idx[:, None, :, None].expand_as(k)
-                    k_cache.scatter_(2, indices, k)
-                    v_cache.scatter_(2, indices, v)
-                else:
-                    k_cache[slot_ids[:, None], :, write_idx] = k.transpose(1, 2)
-                    v_cache[slot_ids[:, None], :, write_idx] = v.transpose(1, 2)
-                    k_cache = k_cache.index_select(0, slot_ids)
-                    v_cache = v_cache.index_select(0, slot_ids)
+                k_cache = append_history(cache.stage_k[s_idx][l_idx], k, slot_ids, dim=2)
+                v_cache = append_history(cache.stage_v[s_idx][l_idx], v, slot_ids, dim=2)
                 with sdpa_kernel(CODEC_ATTENTION_BACKENDS):
                     attn_out = F.scaled_dot_product_attention(q, k_cache, v_cache, attn_mask=attn_mask)
                 x = layer.add_attention(x, attn_out.transpose(1, 2).reshape_as(x))
@@ -580,17 +557,6 @@ class Zonos3CodecDecoder(nn.Module):
 
         return [r if r is not None else torch.zeros((0,), dtype=torch.float32, device=device) for r in results]
 
-    @torch.no_grad()
-    def decode_streaming_chunk(
-        self,
-        state: Zonos3StreamState,
-        new_codes: torch.Tensor,
-        *,
-        finished: bool,
-    ) -> torch.Tensor:
-        """Advance a stream's causal state by ``new_codes (1, 10, T_new)`` and emit stable 44.1 kHz samples."""
-        return self.decode_streaming_batch([(state, new_codes, finished)])[0]
-
 
 class Zonos3CodecDecoderStage(nn.Module):
     """Stage-1 vLLM-Omni generation model wrapping ``Zonos3CodecDecoder`` for async-chunk streaming."""
@@ -659,58 +625,43 @@ class Zonos3CodecDecoderStage(nn.Module):
             return OmniOutput(text_hidden_states=None, multimodal_outputs={"model_outputs": [], "sr": []})
 
         num_reqs = len(runtime_additional_information)
-        outputs: list[torch.Tensor | None] = [None] * num_reqs
+        outputs = [torch.empty(0, dtype=torch.float32) for _ in range(num_reqs)]
         sample_rates: list[torch.Tensor] = [torch.tensor(self.sample_rate, dtype=torch.int64) for _ in range(num_reqs)]
-        stream_indices: list[int] = []
-        stream_req_ids: list[str] = []
+        stream_indices: list[tuple[int, str]] = []
         stream_items: list[tuple[Zonos3StreamState, torch.Tensor, bool]] = []
 
         for idx, req_info in enumerate(runtime_additional_information):
-            codes_obj = req_info.get("codes.audio")
-            nested_codes = req_info.get("codes")
-            if codes_obj is None and isinstance(nested_codes, dict):
-                codes_obj = nested_codes.get("audio")
-            meta_obj = req_info.get("meta")
-            raw_finished = req_info.get(
-                "meta.finished", meta_obj.get("finished", True) if isinstance(meta_obj, dict) else True
-            )
-            finished = bool(raw_finished.item()) if isinstance(raw_finished, torch.Tensor) else bool(raw_finished)
-            req_id = str(
-                req_info.get(
-                    "meta.request_id",
-                    meta_obj.get("request_id", f"req-{idx}") if isinstance(meta_obj, dict) else f"req-{idx}",
-                )
-            )
+            payload = flatten_payload(req_info)
+            codes_obj = payload.get("codes.audio")
+            finished = bool(payload.get("meta.finished", True))
+            req_id = str(payload.get("meta.request_id", f"req-{idx}"))
             if not isinstance(codes_obj, torch.Tensor):
-                outputs[idx] = torch.zeros((0,), dtype=torch.float32)
                 continue
 
             codes = codes_obj.transpose(0, 1).unsqueeze(0) if codes_obj.ndim == 2 else codes_obj
             if codes.shape[-1] == 0 and req_id not in self._stream_states:
-                outputs[idx] = torch.zeros((0,), dtype=torch.float32)
-            elif finished and req_id not in self._stream_states:
+                continue
+            if finished and req_id not in self._stream_states:
                 outputs[idx] = self.decoder.decode(codes)[0]
             else:
                 state = self._stream_states.get(req_id)
                 if state is None:
                     state = self.decoder.create_stream_state()
                     self._stream_states[req_id] = state
-                stream_indices.append(idx)
-                stream_req_ids.append(req_id)
+                stream_indices.append((idx, req_id))
                 stream_items.append((state, codes, finished))
 
         if stream_items:
             stream_audios = self.decoder.decode_streaming_batch(stream_items)
-            for idx, req_id, (state, _, finished), audio in zip(
-                stream_indices, stream_req_ids, stream_items, stream_audios, strict=True
+            for (idx, req_id), (state, _, finished), audio in zip(
+                stream_indices, stream_items, stream_audios, strict=True
             ):
                 outputs[idx] = audio
                 if finished:
                     self._stream_states.pop(req_id, None)
                     self.decoder.release_stream_state(state)
 
-        final_outputs = [out if out is not None else torch.zeros((0,), dtype=torch.float32) for out in outputs]
         return OmniOutput(
             text_hidden_states=None,
-            multimodal_outputs={"model_outputs": final_outputs, "sr": sample_rates},
+            multimodal_outputs={"model_outputs": outputs, "sr": sample_rates},
         )

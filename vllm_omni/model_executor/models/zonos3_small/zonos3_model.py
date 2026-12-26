@@ -45,6 +45,7 @@ from vllm.v1.attention.backend import AttentionType
 from vllm_omni.model_executor.models.haru.router import BiasedLogitsTopKRouter
 from vllm_omni.model_executor.models.zonos3_small.audio_tokenizer import (
     Zonos3CodecEncoder,
+    apply_interleaved_rope,
     resolve_codec_directory,
 )
 from vllm_omni.model_executor.models.zonos3_small.constants import (
@@ -71,7 +72,6 @@ from vllm_omni.model_executor.models.zonos3_small.reference_encoder import (
     RefcompDequantizer,
     RefcompModule,
     WaveEncoder,
-    apply_interleaved_rope,
     load_wave_encoder,
     resolve_wave_encoder_path,
     rope_table,

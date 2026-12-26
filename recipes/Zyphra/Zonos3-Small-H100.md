@@ -73,12 +73,16 @@ Checkpoints with `wave_encoder.safetensors` use it for context audio.
 Audio continuation and checkpoints without a wave encoder require
 `teacher.safetensors` and `codec_encoder.safetensors` for waveform inputs.
 
+The first launch can take several minutes while FlashInfer compiles kernels.
+The commands below allow extra time for individual stages and overall startup.
+
 ### One H100 with INT8 expert weights
 
 ```bash
 vllm serve Zyphra/ZONOS3-Small \
   --omni \
   --host 0.0.0.0 \
+  --stage-init-timeout 1200 \
   --deploy-config vllm_omni/deploy/zonos3_small_1gpu.yaml \
   --port 8000
 ```
@@ -89,6 +93,7 @@ vllm serve Zyphra/ZONOS3-Small \
 vllm serve Zyphra/ZONOS3-Small \
   --omni \
   --host 0.0.0.0 \
+  --stage-init-timeout 1500 --init-timeout 1800 \
   --deploy-config vllm_omni/deploy/zonos3_small.yaml \
   --port 8000
 ```

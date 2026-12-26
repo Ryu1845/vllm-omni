@@ -16,6 +16,7 @@ from safetensors.torch import load_file as load_safetensors
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from vllm.logger import init_logger
+from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.transformers_utils.repo_utils import try_to_load_from_cache
 
 from vllm_omni.model_executor.models.zonos3_small.constants import (
@@ -81,36 +82,30 @@ def resolve_codec_directory(
     explicit_codec_path: str | None = None,
     audio_tokenizer_name_or_path: str | None = None,
 ) -> Path | None:
-    """Resolve the local ZAC-1 codec directory in priority order.
-
-    1. ``explicit_codec_path`` (e.g., from ``hf_overrides`` / ``codec_path``)
-    2. Local subdirectories inside ``model_path`` (``model_path``, ``codec/``, ``autoencoder/``)
-    3. ``audio_tokenizer_name_or_path`` from ``processor_config.json`` or default ``Zyphra/ZAC-1-hf``
-       via ``vllm.transformers_utils.repo_utils.try_to_load_from_cache``.
-    """
-    candidates: list[Path] = []
-    if explicit_codec_path:
-        candidates.append(Path(explicit_codec_path))
-    env_codec_path = os.environ.get("ZONOS3_CODEC_PATH")
-    if env_codec_path:
-        candidates.append(Path(env_codec_path))
-
+    """Prefer explicit and bundled ZAC-1 weights over a cached or downloaded codec."""
     base = Path(model_path)
-    if base.exists():
-        candidates.extend([base, base / "zonos3", base / "codec", base / "autoencoder"])
-        proc_cfg = base / "processor_config.json"
-        if proc_cfg.is_file() and not audio_tokenizer_name_or_path:
-            try:
-                data = json.loads(proc_cfg.read_text(encoding="utf-8"))
-                tok_cfg = data.get("audio_tokenizer")
-                if isinstance(tok_cfg, dict):
-                    audio_tokenizer_name_or_path = tok_cfg.get("audio_tokenizer_name_or_path")
-            except (OSError, ValueError):
-                logger.debug("Could not parse processor_config.json at %s", proc_cfg)
+    paths = (
+        explicit_codec_path,
+        os.getenv("ZONOS3_CODEC_PATH"),
+        base,
+        base / "zonos3",
+        base / "codec",
+        base / "autoencoder",
+    )
+    for path in paths:
+        if path and (Path(path) / DECODER_FILE).is_file():
+            return Path(path)
 
-    for cand in candidates:
-        if (cand / DECODER_FILE).is_file() or (cand / "autoencoder" / "generator.pt").is_file():
-            return cand
+    proc_cfg = base / "processor_config.json"
+    if not audio_tokenizer_name_or_path and proc_cfg.is_file():
+        try:
+            tokenizer = json.loads(proc_cfg.read_text(encoding="utf-8")).get("audio_tokenizer")
+            if isinstance(tokenizer, dict):
+                repo = tokenizer.get("audio_tokenizer_name_or_path")
+                if repo != "Zyphra/ZAC-1":
+                    audio_tokenizer_name_or_path = repo
+        except (OSError, ValueError):
+            logger.debug("Could not parse processor_config.json at %s", proc_cfg)
 
     repo_id = audio_tokenizer_name_or_path or DEFAULT_AUDIO_TOKENIZER_REPO
     repo_path = Path(repo_id)
@@ -187,22 +182,16 @@ def sinc_kernel(
     lowpass_filter_width: int = 6,
     rolloff: float = 0.99,
     *,
-    phase_dtype: torch.dtype = torch.float64,
+    dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Build Hann-windowed sinc resampling kernel matching torchaudio / ZAC-1 training."""
-    gcd = math.gcd(int(orig_freq), int(new_freq))
-    orig = int(orig_freq) // gcd
-    new = int(new_freq) // gcd
-    base_freq = min(orig, new) * rolloff
-    width = math.ceil(lowpass_filter_width * orig / base_freq)
-    idx = torch.arange(-width, width + orig, dtype=torch.float64)[None, None] / orig
-    t = torch.arange(0, -new, -1, dtype=phase_dtype)[:, None, None] / new + idx
-    t = (t * base_freq).clamp_(-lowpass_filter_width, lowpass_filter_width)
-    window = torch.cos(t * math.pi / lowpass_filter_width / 2) ** 2
-    t = t * math.pi
-    scale = base_freq / orig
-    kernels = torch.where(t == 0, torch.ones_like(t), t.sin() / t)
-    return (kernels * window * scale).to(torch.float32)
+    """Use torchaudio's Hann-windowed kernel with the training-time phase precision."""
+    from torchaudio.transforms import Resample
+
+    if orig_freq == new_freq:
+        return torch.ones(1, 1, 1, dtype=torch.float32)
+    return Resample(
+        orig_freq, new_freq, lowpass_filter_width=lowpass_filter_width, rolloff=rolloff, dtype=dtype
+    ).kernel.float()
 
 
 def sinc_resample(
@@ -231,22 +220,13 @@ def scaled_residual(hidden_states: torch.Tensor, update: torch.Tensor, scale: to
 
 
 def rotary_tables(positions: torch.Tensor, head_dimension: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """RoPE cosines and signed sines ``(..., head_dim)`` for float32 ``positions``."""
-    frequencies = torch.exp(
-        torch.arange(head_dimension // 2, device=positions.device, dtype=torch.float32)
-        * (-math.log(ROPE_MAX_PERIOD) * 2 / head_dimension)
-    )
-    angles = positions[..., None] * frequencies
-    rotary_cos = angles.cos().repeat_interleave(2, dim=-1)
-    rotary_sine = angles.sin()
-    return rotary_cos, torch.stack((-rotary_sine, rotary_sine), dim=-1).flatten(-2)
+    frequencies = torch.arange(head_dimension // 2, device=positions.device, dtype=positions.dtype)
+    angles = positions[..., None] * torch.exp(frequencies * (-math.log(ROPE_MAX_PERIOD) * 2 / head_dimension))
+    return angles.cos().float(), angles.sin().float()
 
 
-def apply_codec_rope(x: torch.Tensor, rotary_cos: torch.Tensor, rotary_signed_sin: torch.Tensor) -> torch.Tensor:
-    """Apply interleaved RoPE to ``x`` shaped ``(B, H, T, D)`` using ``(T, D)`` cos/signed_sin."""
-    xf = x.float()
-    swapped = torch.stack((xf[..., 1::2], xf[..., 0::2]), dim=-1).flatten(-2)
-    return (xf * rotary_cos + swapped * rotary_signed_sin).to(x.dtype)
+def apply_interleaved_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    return ApplyRotaryEmb.forward_static(x, cos, sin, is_neox_style=False, enable_fp32_compute=True)
 
 
 def nearest_codes(
@@ -274,14 +254,7 @@ class CausalConv1d(nn.Conv1d):
         return (self.kernel_size[0] - 1) * self.dilation[0] - (self.stride[0] - 1)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return F.conv1d(
-            F.pad(hidden_states, (self.left_padding, 0)),
-            self.weight,
-            self.bias,
-            stride=self.stride,
-            dilation=self.dilation,
-            groups=self.groups,
-        )
+        return super().forward(F.pad(hidden_states, (self.left_padding, 0)))
 
 
 class ConvNeXtBlock(nn.Module):
@@ -311,6 +284,18 @@ def convnext_stack(blocks: nn.ModuleList | nn.Sequential, hidden_states: torch.T
     return x.transpose(1, 2).contiguous()
 
 
+def append_history(cache: torch.Tensor, x: torch.Tensor, slot_ids: torch.Tensor | None, dim: int) -> torch.Tensor:
+    """Return history plus the entire chunk and retain the newest window for the next call."""
+    prev = cache if slot_ids is None else cache.index_select(0, slot_ids)
+    full = torch.cat((prev.to(x.dtype), x), dim=dim)
+    tail = full.narrow(dim, x.size(dim), cache.size(dim)).detach()
+    if slot_ids is None:
+        cache.copy_(tail)
+    else:
+        cache.index_copy_(0, slot_ids, tail)
+    return full
+
+
 def stream_convnext(
     blocks: nn.ModuleList | nn.Sequential,
     x: torch.Tensor,
@@ -318,15 +303,9 @@ def stream_convnext(
     slot_ids: torch.Tensor | None,
 ) -> torch.Tensor:
     for block, cache in zip(blocks, history, strict=True):
-        prev = cache if slot_ids is None else cache.index_select(0, slot_ids)
-        full = torch.cat((prev.to(x.dtype), x), dim=-1)
+        full = append_history(cache, x, slot_ids, dim=-1)
         conv = block.dwconv
         x = block.add_pointwise(x, F.conv1d(full, conv.weight, conv.bias, groups=conv.groups))
-        tail = full[..., -cache.shape[-1] :].detach()
-        if slot_ids is None:
-            cache.copy_(tail)
-        else:
-            cache.index_copy_(0, slot_ids, tail)
     return x
 
 
@@ -464,16 +443,15 @@ class ProjectedTransformerLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         rotary_cos: torch.Tensor,
-        rotary_signed_sin: torch.Tensor,
+        rotary_sin: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         batch_size, frame_count, model_dimension = hidden_states.shape
         head_dim = model_dimension // self.head_count
         normed = self.norm1(hidden_states.to(self.norm1.weight.dtype)).to(self.qkv.weight.dtype)
-        qkv = self.qkv(normed).reshape(batch_size, frame_count, 3, self.head_count, head_dim)
-        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-        q = apply_codec_rope(q, rotary_cos, rotary_signed_sin)
-        k = apply_codec_rope(k, rotary_cos, rotary_signed_sin)
-        return q, k, v
+        qkv = self.qkv(normed).reshape(batch_size, frame_count, 3 * self.head_count, head_dim)
+        qk, v = qkv.split((2 * self.head_count, self.head_count), dim=2)
+        q, k = apply_interleaved_rope(qk, rotary_cos, rotary_sin).chunk(2, dim=2)
+        return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
 
     def add_attention(self, hidden_states: torch.Tensor, attention_output: torch.Tensor) -> torch.Tensor:
         hidden_states = scaled_residual(hidden_states, self.attention_out(attention_output), self.attention_scale)
@@ -485,12 +463,12 @@ class ProjectedTransformerLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         rotary_cos: torch.Tensor,
-        rotary_signed_sin: torch.Tensor,
+        rotary_sin: torch.Tensor,
         window_mask: torch.Tensor | None,
     ) -> torch.Tensor:
         batch_size, frame_count, model_dimension = hidden_states.shape
         head_dim = model_dimension // self.head_count
-        q, k, v = self.rotated_qkv(hidden_states, rotary_cos, rotary_signed_sin)
+        q, k, v = self.rotated_qkv(hidden_states, rotary_cos, rotary_sin)
         if window_mask is None:
             with sdpa_kernel(CODEC_ATTENTION_BACKENDS):
                 attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
@@ -578,16 +556,7 @@ class _Wav2Vec2BertTeacher(nn.Module):
             Wav2Vec2BertFeatureProjection,
         )
 
-        cfg = Wav2Vec2BertConfig(
-            hidden_size=config["hidden_size"],
-            num_hidden_layers=config["num_hidden_layers"],
-            num_attention_heads=config["num_attention_heads"],
-            intermediate_size=config["intermediate_size"],
-            hidden_act="silu",
-            layer_norm_eps=config["layer_norm_eps"],
-            feature_projection_input_dim=config["feature_projection_input_dim"],
-            conv_depthwise_kernel_size=config["conv_depthwise_kernel_size"],
-        )
+        cfg = Wav2Vec2BertConfig.from_dict(config, hidden_act="silu")
         self.feature_projection = Wav2Vec2BertFeatureProjection(cfg)
         self.encoder = Wav2Vec2BertEncoder(cfg)
         for layer in self.encoder.layers:
@@ -622,7 +591,7 @@ class W2vBertSemanticFeatures(nn.Module):
         )
         self.register_buffer("mel_filters", fbank_mel_filters.double(), persistent=False)
         self.teacher = teacher
-        self.teacher_resample_kernel = sinc_kernel(input_sample_rate_hz, TEACHER_SAMPLE_RATE_HZ)
+        self.teacher_resample_kernel = sinc_kernel(input_sample_rate_hz, TEACHER_SAMPLE_RATE_HZ, dtype=torch.float64)
 
     @classmethod
     def from_artifact(
@@ -636,7 +605,8 @@ class W2vBertSemanticFeatures(nn.Module):
         config_file = codec_dir / "config.json"
         if not teacher_file.is_file() or not config_file.is_file():
             raise FileNotFoundError(f"Expected {TEACHER_FILE} and config.json in {codec_dir}")
-        teacher_cfg = json.loads(config_file.read_text())["teacher"]
+        config = json.loads(config_file.read_text())
+        teacher_cfg = config.get("semantic_model_config") or config["teacher"]
         state = load_safetensors(str(teacher_file), device="cpu")
         window = state.pop(FBANK_WINDOW)
         mel_filters = state.pop(FBANK_MEL_FILTERS)

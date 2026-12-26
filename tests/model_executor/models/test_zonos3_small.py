@@ -451,25 +451,90 @@ def test_continue_prefix_controls(prefix_len: int) -> None:
         torch.testing.assert_close(allow[0], step - cb >= (0 if prefix_len else 1))
 
 
+@torch.inference_mode()
+@pytest.mark.parametrize("pooled", [False, True])
+def test_streaming_codec_matches_offline_across_context_boundary(pooled: bool) -> None:
+    from vllm_omni.model_executor.models.zonos3_small import codec_decoder as zac
+
+    torch.manual_seed(42)
+    spec = zac.TransformerStageSpec(
+        input_dimension=8,
+        model_dimension=8,
+        output_dimension=None,
+        head_count=2,
+        layer_count=1,
+        feedforward_dimension=16,
+        context_frames=5,
+    )
+    stage = zac.ProjectedTransformer(spec)
+    stage.layers[0].attention_scale.fill_(1)
+    stage.layers[0].ffn_scale.fill_(1)
+    decoder = Mock(
+        spec=zac.Zonos3CodecDecoder,
+        quantizer=SimpleNamespace(decode=lambda x, *_: x),
+        transformer_stages=[stage],
+        head=SimpleNamespace(blocks=[]),
+        _compute_dtype=torch.float32,
+    )
+    x = torch.randn(2 if pooled else 1, 8, 13)
+    cache = zac._StreamBuffers(decoder, x.shape[0], x.device, x.dtype)
+    slots = torch.tensor([1, 0]) if pooled else None
+    outputs = []
+    for start, end in [(0, 4), (4, 7), (7, 13)]:
+        lengths = torch.tensor([start, start]) if pooled else start
+        outputs.append(zac.Zonos3CodecDecoder._run_streaming_trunk(decoder, x[..., start:end], cache, lengths, slots))
+    torch.testing.assert_close(torch.cat(outputs, dim=-1), stage(x))
+
+
+@pytest.mark.parametrize("key", ["semantic_model_config", "teacher"])
+def test_zac_teacher_loads_hf_and_native_configs(tmp_path, key) -> None:
+    import json
+
+    from safetensors.torch import save_file
+
+    from vllm_omni.model_executor.models.zonos3_small import audio_tokenizer as zac
+
+    cfg = dict(
+        hidden_size=8,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        intermediate_size=16,
+        left_max_position_embeddings=3,
+        right_max_position_embeddings=1,
+    )
+    (tmp_path / "config.json").write_text(json.dumps({key: cfg}))
+    weights = zac._Wav2Vec2BertTeacher(cfg).state_dict()
+    weights[zac.FBANK_WINDOW] = torch.ones(zac.TEACHER_WINDOW_SAMPLES)
+    weights[zac.FBANK_MEL_FILTERS] = torch.ones(257, 80)
+    save_file(weights, tmp_path / zac.TEACHER_FILE)
+    model = zac.W2vBertSemanticFeatures.from_artifact(tmp_path, "cpu")
+    assert model.teacher.encoder.layers[0].self_attn.distance_embedding.weight.shape == (5, 4)
+
+
 def test_resolve_codec_directory(tmp_path, monkeypatch) -> None:
     from vllm_omni.model_executor.models.zonos3_small import audio_tokenizer
 
     monkeypatch.delenv("ZONOS3_CODEC_PATH", raising=False)
     model_dir = tmp_path / "model"
     (model_dir / "zonos3").mkdir(parents=True)
+    (model_dir / "autoencoder").mkdir()
+    (model_dir / "autoencoder" / "generator.pt").touch()
     (model_dir / "zonos3" / audio_tokenizer.DECODER_FILE).write_bytes(b"")
     assert audio_tokenizer.resolve_codec_directory(model_dir) == model_dir / "zonos3"
 
     hf_only = tmp_path / "hf_only"
     hf_only.mkdir()
     (hf_only / "model.safetensors").write_bytes(b"")
-    (hf_only / "config.json").write_text("{}", encoding="utf-8")
+    (hf_only / "processor_config.json").write_text(
+        '{"audio_tokenizer":{"audio_tokenizer_name_or_path":"Zyphra/ZAC-1"}}'
+    )
     dl_dir = tmp_path / "downloaded"
     dl_dir.mkdir()
     (dl_dir / audio_tokenizer.DECODER_FILE).write_bytes(b"")
 
     class _FakeApi:
         def snapshot_download(self, **kwargs):
+            assert kwargs["repo_id"] == "Zyphra/ZAC-1-hf"
             return str(dl_dir)
 
     monkeypatch.setattr(audio_tokenizer, "try_to_load_from_cache", lambda *a, **kw: None)

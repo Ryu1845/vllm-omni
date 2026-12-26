@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -21,21 +22,6 @@ def softcap_logits(logits: torch.Tensor, cap: float = LOGIT_SOFTCAP) -> torch.Te
     return cap * torch.tanh(logits.float() / cap)
 
 
-def _splitmix64_uniform(seeds: torch.Tensor, step_counters: torch.Tensor, width: int) -> torch.Tensor:
-    """Deterministic uniform ``(0, 1)`` floats of shape ``[B, width]`` on device without host sync."""
-    col = torch.arange(width, device=seeds.device, dtype=torch.int32)[None, :]
-    s = (seeds & 0x7FFFFFFF).to(torch.int32)[:, None]
-    t = (step_counters & 0x7FFFFFFF).to(torch.int32)[:, None]
-    x = s ^ (t * 668265261) ^ (col * 374761393)
-    x = x ^ ((x >> 16) & 0xFFFF)
-    x = x * 73244475
-    x = x ^ ((x >> 16) & 0xFFFF)
-    x = x * 73244475
-    x = x ^ ((x >> 16) & 0xFFFF)
-    mantissa = (x & ((1 << 24) - 1)).to(torch.float32)
-    return (mantissa + 0.5) / float(1 << 24)
-
-
 def _sample_from_logits(
     logits: torch.Tensor,
     temperature: torch.Tensor,
@@ -46,53 +32,41 @@ def _sample_from_logits(
     num_filtered: int,
     num_codebooks: int = 1,
 ) -> torch.Tensor:
-    unfiltered = None
-    if logits.is_cuda and num_filtered < seeds.shape[0]:
+    rows = torch.arange(logits.shape[0], device=logits.device)
+    req_idx = rows // num_codebooks
+    temperature = temperature.clamp_min(0)
+    if num_filtered or not logits.is_cuda:
+        t = temperature[req_idx, None]
+        logits = logits / torch.where(t > 0, t, 1.0)
+    if num_filtered:
+        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p, apply_top_k_top_p_pytorch
+
+        vocab = logits.shape[-1]
+        k = torch.where(top_k > 0, top_k.clamp_max(vocab), vocab)
+        filter_logits = apply_top_k_top_p if logits.is_cuda else apply_top_k_top_p_pytorch
+        logits = filter_logits(logits, k[req_idx], top_p[req_idx])
+
+    if logits.is_cuda:
         from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 
-        rows = torch.arange(logits.shape[0], device=logits.device)
-        req_idx = rows // num_codebooks
         pos = step_counters[req_idx] * num_codebooks + rows % num_codebooks
-        unfiltered = gumbel_sample(
+        return gumbel_sample(
             logits,
             req_idx,
-            temperature.clamp_min(0),
+            temperature,
             seeds.contiguous(),
             pos,
-            apply_temperature=True,
+            apply_temperature=not num_filtered,
             is_drafting=False,
         )
-        if num_filtered == 0:
-            return unfiltered
 
-    uniform = _splitmix64_uniform(seeds, step_counters, num_codebooks).reshape(-1)
-    if num_codebooks > 1:
-        temperature = temperature.repeat_interleave(num_codebooks)
-        top_k = top_k.repeat_interleave(num_codebooks)
-        top_p = top_p.repeat_interleave(num_codebooks)
-    vocab = logits.shape[-1]
-    greedy = temperature <= 0.0
-    safe_temp = torch.where(greedy, 1.0, temperature)
-    scaled = logits / safe_temp[:, None]
-
-    sorted_logits, sorted_indices = torch.sort(scaled, dim=-1, descending=True)
-    ranks = torch.arange(vocab, device=logits.device)
-    effective_k = torch.where(top_k > 0, top_k, vocab)
-    sorted_logits.masked_fill_(ranks >= effective_k[:, None], float("-inf"))
-
-    sorted_probs = torch.softmax(sorted_logits, dim=-1)
-    cum_probs = torch.cumsum(sorted_probs, dim=-1)
-    effective_p = torch.where((top_p > 0.0) & (top_p < 1.0), top_p, 1.0)
-    sorted_logits.masked_fill_(cum_probs - sorted_probs > effective_p[:, None], float("-inf"))
-
-    probs = torch.softmax(sorted_logits, dim=-1)
-    cdf = torch.cumsum(probs, dim=-1)
-    picked_pos = torch.searchsorted(cdf, uniform[:, None].clamp(max=1.0 - 1e-7)).clamp(max=vocab - 1)
-    sampled = sorted_indices.gather(1, picked_pos).squeeze(-1)
-    sampled = torch.where(greedy, sorted_indices[:, 0], sampled)
-    if unfiltered is not None:
-        return torch.where((top_k > 0) | (top_p < 1.0), sampled, unfiltered)
-    return sampled
+    for block, seed, step, temp in zip(
+        logits.split(num_codebooks), seeds.tolist(), step_counters.tolist(), temperature.tolist(), strict=True
+    ):
+        if temp > 0:
+            rng = np.random.default_rng([seed % (1 << 64), step])
+            block.add_(torch.from_numpy(rng.gumbel(size=block.shape)))
+    return logits.argmax(dim=-1)
 
 
 def sample_audio_rows(

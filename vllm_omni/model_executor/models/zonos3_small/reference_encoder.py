@@ -18,13 +18,14 @@ from safetensors import safe_open
 from torch import nn
 from torch.nn.attention import sdpa_kernel
 from vllm.logger import init_logger
-from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.transformers_utils.repo_utils import try_to_load_from_cache
 
 from vllm_omni.model_executor.models.zonos3_small.audio_tokenizer import (
     CODEC_ATTENTION_BACKENDS,
     DECODER_FILE,
     SemanticResidualQuantizer,
+    apply_interleaved_rope,
+    rotary_tables,
     sinc_kernel,
     sinc_resample,
 )
@@ -37,7 +38,6 @@ WAVE_ENCODER_FILE = "wave_encoder.safetensors"
 QUERY_BLOCK_TOKENS = 256
 BLOCKS_PER_PASS = 64
 LAYER_NORM_EPSILON = 1e-5
-ROTATION_PERIOD = 10000.0
 
 
 def rope_table(
@@ -48,10 +48,6 @@ def rope_table(
     t = torch.arange(max_seqlen, device=device, dtype=torch.float32)
     phases = torch.outer(t, inv)
     return torch.view_as_real(torch.polar(torch.ones_like(phases), phases))
-
-
-def apply_interleaved_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    return ApplyRotaryEmb.forward_static(x, cos, sin, is_neox_style=False, enable_fp32_compute=True)
 
 
 class WaveLayer(nn.Module):
@@ -80,12 +76,8 @@ class WaveLayer(nn.Module):
     def rotation(self, positions: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         key = (positions, device)
         if key not in self.rotations:
-            frequencies = torch.exp(
-                torch.arange(self.head_width // 2, device=device, dtype=torch.float64)
-                * (-math.log(ROTATION_PERIOD) * 2 / self.head_width)
-            )
-            phases = torch.arange(positions, device=device, dtype=torch.float64)[:, None] * frequencies[None]
-            self.rotations[key] = (phases.cos().float(), phases.sin().float())
+            indices = torch.arange(positions, device=device, dtype=torch.float64)
+            self.rotations[key] = rotary_tables(indices, self.head_width)
         return self.rotations[key]
 
     def attend(self, tokens: torch.Tensor, first: int, last: int) -> torch.Tensor:
@@ -195,7 +187,6 @@ class WaveEncoder(nn.Module):
         kernel = sinc_kernel(
             self.sample_rate,
             self.internal_sample_rate,
-            phase_dtype=torch.int64,
             lowpass_filter_width=int(layout["resample"]["lowpass_filter_width"]),
             rolloff=float(layout["resample"]["rolloff"]),
         )
